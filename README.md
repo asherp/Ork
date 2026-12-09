@@ -26,3 +26,46 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 - **Oracles** only publish signed outcomes.
 - **Ordinary mints** only handle ecash.
 - **Traders** create conditional claims with each other.
+
+## This crate: `oracular`
+
+`oracular` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit). It is an early scaffold, not ready for real funds.
+
+The first market type is a Bitcoin **difficulty epoch**: will the difficulty go UP or DOWN at the next retarget?
+
+- Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`.
+- It resolves **UP** if the difficulty of block `(n + 1) * 2016` is strictly greater than that of block `n * 2016`, and **DOWN** otherwise (ties resolve DOWN).
+- Collateral is `sat` ecash. Each side has its own keyset, with custom units such as `e458_up` and `e458_down`, so claims are ordinary Cashu proofs.
+- Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation`, so the oracle's track record can be audited.
+
+| Operation | When | In | Out |
+|-----------|------|----|-----|
+| `split` | before resolution | N sat | N UP + N DOWN |
+| `merge` | before resolution | N UP + N DOWN | N sat |
+| `resolve` | once the retarget block exists | on-chain difficulty | signed `Attestation` |
+| `redeem` | after resolution | N winning claims | N sat minus the redemption fee |
+
+Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP endpoints for the operations above, persistent storage for attestations and their publication, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Hashrate-backed collateral (hashu) is a later idea; collateral is a CDK unit, so it can be added as another unit.
+
+### Build and test
+
+You need Rust 1.85 or newer and `protoc`, which CDK's signatory needs at build time.
+
+```sh
+# Debian/Ubuntu: sudo apt-get install protobuf-compiler
+# macOS:         brew install protobuf
+cargo test
+```
+
+### Publish to crates.io
+
+```sh
+git clone https://github.com/asherp/cachu-oracle && cd cachu-oracle
+cargo login            # paste a token from https://crates.io/settings/tokens
+cargo publish --dry-run
+cargo publish
+```
+
+## License
+
+MIT
