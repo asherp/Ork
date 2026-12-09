@@ -1,10 +1,11 @@
 //! End-to-end: deposit, split, merge, resolve, redeem.
 
-use cdk::amount::SplitTarget;
-use cdk::dhke::construct_proofs;
-use cdk::nuts::{CurrencyUnit, PreMintSecrets, Proofs};
-use cdk::secp256k1::Keypair;
-use cdk::{Amount, SECP256K1};
+use cdk_common::amount::SplitTarget;
+use cdk_common::bitcoin::secp256k1::Keypair;
+use cdk_common::dhke::construct_proofs;
+use cdk_common::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, Proofs};
+use cdk_common::{Amount, SECP256K1};
+use oracular::cdk_common;
 use oracular::{EpochMarket, Error, OracleConfig, OracleMint, Outcome, StaticDifficulty};
 
 const EPOCH: u32 = 458;
@@ -13,7 +14,6 @@ async fn setup() -> OracleMint {
     let config = OracleConfig {
         markets: vec![EpochMarket::new(EPOCH)],
         redemption_fee_ppk: 10, // 1%
-        name: "test oracle-mint".into(),
     };
     let oracle_key = Keypair::from_seckey_slice(&SECP256K1, &[7u8; 32]).unwrap();
     OracleMint::new_in_memory(config, &[1u8; 64], oracle_key)
@@ -23,7 +23,7 @@ async fn setup() -> OracleMint {
 
 /// Blank outputs for `amount` in `unit`.
 fn premint(om: &OracleMint, unit: &CurrencyUnit, amount: u64) -> PreMintSecrets {
-    let id = *om.mint().get_active_keysets().get(unit).unwrap();
+    let (id, _) = om.active_keyset(unit).unwrap();
     let amounts: Vec<u64> = (0..32).map(|i| 1u64 << i).collect();
     PreMintSecrets::random(
         id,
@@ -35,21 +35,15 @@ fn premint(om: &OracleMint, unit: &CurrencyUnit, amount: u64) -> PreMintSecrets 
 }
 
 /// Turn blind signatures into proofs.
-fn unblind(om: &OracleMint, pre: &PreMintSecrets, sigs: Vec<cdk::nuts::BlindSignature>) -> Proofs {
-    let keys = om
-        .mint()
-        .keyset_pubkeys(&pre.keyset_id)
-        .unwrap()
-        .keysets
-        .remove(0)
-        .keys;
-    construct_proofs(sigs, pre.rs(), pre.secrets(), &keys).unwrap()
+fn unblind(om: &OracleMint, pre: &PreMintSecrets, sigs: Vec<BlindSignature>) -> Proofs {
+    let keys = om.keys(&pre.keyset_id).unwrap();
+    construct_proofs(sigs, pre.rs(), pre.secrets(), keys).unwrap()
 }
 
 /// Stand-in for a Lightning deposit: the mint issues `amount` sat directly.
 async fn deposit(om: &OracleMint, amount: u64) -> Proofs {
     let pre = premint(om, &CurrencyUnit::Sat, amount);
-    let sigs = om.mint().blind_sign(pre.blinded_messages()).await.unwrap();
+    let sigs = om.issue_collateral(pre.blinded_messages()).await.unwrap();
     unblind(om, &pre, sigs)
 }
 

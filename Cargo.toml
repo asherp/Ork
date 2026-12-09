@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Oracle-mint on CDK: a Cashu mint that issues fully backed YES/NO claims on Bitcoin difficulty epochs and publishes signed resolutions"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+authors = ["Oracular contributors"]
 repository = "https://github.com/asherp/cachu-oracle"
 homepage = "https://github.com/asherp/cachu-oracle"
 readme = "README.md"
@@ -13,8 +14,8 @@ categories = ["cryptography::cryptocurrencies"]
 exclude = [".github/", "target/"]
 
 [dependencies]
-cdk = { version = "0.18.7", default-features = false, features = ["mint"] }
 cdk-common = { version = "0.18.7", default-features = false, features = ["mint"] }
+cdk-signatory = { version = "0.18.7", default-features = false }
 cdk-sqlite = { version = "0.18.7", default-features = false, features = ["mint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

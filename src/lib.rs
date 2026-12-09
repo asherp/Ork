@@ -11,8 +11,8 @@ pub use difficulty::{DifficultySource, StaticDifficulty};
 pub use market::{EpochMarket, Outcome};
 pub use oracle::{OracleConfig, OracleMint};
 
-/// Re-export of the CDK version this crate is built on.
-pub use cdk;
+/// Re-export of the CDK crates this crate is built on.
+pub use {cdk_common, cdk_signatory};
 
 /// Errors from oracle-mint operations.
 #[derive(Debug, thiserror::Error)]
@@ -36,9 +36,9 @@ pub enum Error {
     #[error("expected unit {expected}, got {got}")]
     WrongUnit {
         /// Required unit.
-        expected: cdk::nuts::CurrencyUnit,
+        expected: cdk_common::nuts::CurrencyUnit,
         /// Unit supplied.
-        got: cdk::nuts::CurrencyUnit,
+        got: cdk_common::nuts::CurrencyUnit,
     },
     /// Amounts don't balance.
     #[error("unbalanced: expected {expected}, got {got}")]
@@ -48,6 +48,12 @@ pub enum Error {
         /// Amount supplied.
         got: u64,
     },
+    /// Keyset is unknown, inactive, or expired.
+    #[error("unknown or inactive keyset {0}")]
+    BadKeyset(cdk_common::nuts::Id),
+    /// The same input or output appears twice.
+    #[error("duplicate inputs or outputs")]
+    Duplicate,
     /// Inputs were already spent.
     #[error("proofs already spent")]
     AlreadySpent,
@@ -56,11 +62,11 @@ pub enum Error {
     BadAttestation,
     /// Error from CDK.
     #[error(transparent)]
-    Cdk(#[from] cdk::Error),
+    Cdk(#[from] cdk_common::Error),
     /// Error from the CDK database layer.
     #[error(transparent)]
-    Database(#[from] cdk::cdk_database::Error),
+    Database(#[from] cdk_common::database::Error),
     /// Error from Cashu NUT-00 types.
     #[error(transparent)]
-    Nut00(#[from] cdk::nuts::nut00::Error),
+    Nut00(#[from] cdk_common::nuts::nut00::Error),
 }

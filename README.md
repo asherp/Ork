@@ -29,7 +29,7 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 
 ## This crate: `oracular`
 
-`oracular` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit). It is an early scaffold, not ready for real funds.
+`oracular` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It is an early scaffold, not ready for real funds.
 
 The first market type is a Bitcoin **difficulty epoch**: will the difficulty go UP or DOWN at the next retarget?
 
@@ -49,11 +49,9 @@ Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP en
 
 ### Build and test
 
-You need Rust 1.85 or newer and `protoc`, which CDK's signatory needs at build time.
+You only need Rust 1.85 or newer. No `protoc` is required: the crate uses CDK's building blocks (`cdk-common`, `cdk-signatory` without its gRPC feature, `cdk-sqlite`) rather than the `cdk` crate's `mint` feature, which forces a protobuf build step.
 
 ```sh
-# Debian/Ubuntu: sudo apt-get install protobuf-compiler
-# macOS:         brew install protobuf
 cargo test
 ```
 
@@ -68,4 +66,4 @@ cargo publish
 
 ## License
 
-MIT
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

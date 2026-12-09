@@ -3,9 +3,9 @@
 //! Every resolution is published as an [`Attestation`] signed with the
 //! oracle's Schnorr key, so anyone can audit the oracle's track record.
 
-use cdk::secp256k1::schnorr::Signature;
-use cdk::secp256k1::{Keypair, Message, XOnlyPublicKey};
-use cdk::SECP256K1;
+use cdk_common::bitcoin::secp256k1::schnorr::Signature;
+use cdk_common::bitcoin::secp256k1::{Keypair, Message, XOnlyPublicKey};
+use cdk_common::SECP256K1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

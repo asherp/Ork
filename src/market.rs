@@ -1,6 +1,6 @@
 //! Market definitions: one Bitcoin difficulty-adjustment epoch, UP vs DOWN.
 
-use cdk::nuts::CurrencyUnit;
+use cdk_common::nuts::CurrencyUnit;
 use serde::{Deserialize, Serialize};
 
 /// Blocks per difficulty-adjustment period.

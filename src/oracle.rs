@@ -1,21 +1,31 @@
-//! The oracle-mint: a CDK [`Mint`] plus split / merge / resolve / redeem.
+//! The oracle-mint: CDK keysets and storage plus split / merge / resolve / redeem.
 //!
 //! Collateral is ordinary `sat` ecash. Each market side has its own keyset
 //! (custom unit, see [`EpochMarket::unit`]), so claims are standard Cashu
-//! proofs that wallets can hold and transfer. Standard NUT operations (swap,
-//! check state, restore) work on claim units unchanged; the operations here
-//! are the ones that cross units.
+//! proofs that wallets can hold and transfer.
+//!
+//! This uses CDK's building blocks directly (`cdk-signatory` for keys and
+//! blind signatures, `cdk-common` types, `cdk-sqlite` storage) rather than
+//! the full `cdk::Mint`, because `cdk`'s `mint` feature forces a gRPC build
+//! step that needs `protoc`. Keeping to these crates means a plain
+//! `cargo build` works.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cdk::mint::{Mint, MintBuilder, UnitConfig};
-use cdk::nuts::{BlindSignature, BlindedMessage, CurrencyUnit, Proofs, ProofsMethods, State};
-use cdk::secp256k1::Keypair;
-use cdk::Amount;
+use cdk_common::bitcoin::secp256k1::{Keypair, XOnlyPublicKey};
 use cdk_common::mint::Operation;
+use cdk_common::nuts::nut02::KeySetVersion;
+use cdk_common::nuts::{
+    BlindSignature, BlindedMessage, CurrencyUnit, Id, Keys, Proofs, ProofsMethods, State,
+};
+use cdk_common::state::check_state_transition;
+use cdk_common::Amount;
+use cdk_signatory::db_signatory::DbSignatory;
+use cdk_signatory::signatory::{RotateKeyArguments, Signatory, SignatoryKeySet};
 use cdk_sqlite::mint::memory;
+use cdk_sqlite::MintSqliteDatabase;
 
 use crate::attestation::Attestation;
 use crate::difficulty::DifficultySource;
@@ -31,8 +41,6 @@ pub struct OracleConfig {
     /// Redemption fee on winning claims, in parts per thousand (10 = 1%).
     /// Rounded up to the next whole unit.
     pub redemption_fee_ppk: u64,
-    /// Public name of the mint.
-    pub name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +51,10 @@ struct MarketState {
 
 /// A Cashu mint that issues YES/NO (UP/DOWN) claims on difficulty epochs.
 pub struct OracleMint {
-    mint: Mint,
+    db: Arc<MintSqliteDatabase>,
+    signatory: DbSignatory,
+    keysets: HashMap<Id, SignatoryKeySet>,
+    active: HashMap<CurrencyUnit, Id>,
     oracle_key: Keypair,
     fee_ppk: u64,
     markets: HashMap<u32, MarketState>,
@@ -60,25 +71,54 @@ impl OracleMint {
         oracle_key: Keypair,
     ) -> Result<Self, Error> {
         let db = Arc::new(memory::empty().await?);
-        let mut builder = MintBuilder::new(db.clone()).with_name(config.name);
 
-        // Mint-level input fees stay at zero: the oracle's revenue is the
-        // redemption fee charged in `redeem`.
-        let unit_config = || UnitConfig {
-            amounts: (0..32).map(|i| 1u64 << i).collect(),
-            input_fee_ppk: 0,
-        };
-        builder.configure_unit(CurrencyUnit::Sat, unit_config())?;
+        // Input fees stay at zero: the oracle's revenue is the redemption fee
+        // charged in `redeem`.
+        let amounts: Vec<u64> = (0..32).map(|i| 1u64 << i).collect();
+        let mut units = HashMap::new();
+        units.insert(CurrencyUnit::Sat, (0, amounts.clone()));
         for market in &config.markets {
             for side in [Outcome::Up, Outcome::Down] {
-                builder.configure_unit(market.unit(side), unit_config())?;
+                units.insert(market.unit(side), (0, amounts.clone()));
             }
         }
 
-        // TODO: register a payment processor (e.g. cdk-ldk-node or a CLN/LND
-        // backend) for `sat` so users can deposit and withdraw over Lightning.
-        let mint = builder.build_with_seed(db, seed).await?;
-        mint.start().await?;
+        // TODO: a payment backend for `sat` deposits and withdrawals over
+        // Lightning, and the standard NUT HTTP API (keys, swap, checkstate).
+        let signatory = DbSignatory::new(db.clone(), seed, units.clone(), HashMap::new()).await?;
+
+        // Create a keyset for every unit that doesn't have an active one yet
+        // (all of them on a fresh database).
+        let existing: HashSet<CurrencyUnit> = signatory
+            .keysets()
+            .await?
+            .keysets
+            .into_iter()
+            .filter(|ks| ks.active)
+            .map(|ks| ks.unit)
+            .collect();
+        for (unit, (input_fee_ppk, amounts)) in units {
+            if !existing.contains(&unit) {
+                signatory
+                    .rotate_keyset(RotateKeyArguments {
+                        unit,
+                        amounts,
+                        input_fee_ppk,
+                        keyset_id_type: KeySetVersion::Version01,
+                        final_expiry: None,
+                    })
+                    .await?;
+            }
+        }
+
+        let mut keysets = HashMap::new();
+        let mut active = HashMap::new();
+        for ks in signatory.keysets().await?.keysets {
+            if ks.active {
+                active.insert(ks.unit.clone(), ks.id);
+            }
+            keysets.insert(ks.id, ks);
+        }
 
         let markets = config
             .markets
@@ -95,20 +135,44 @@ impl OracleMint {
             .collect();
 
         Ok(Self {
-            mint,
+            db,
+            signatory,
+            keysets,
+            active,
             oracle_key,
             fee_ppk: config.redemption_fee_ppk,
             markets,
         })
     }
 
-    /// The underlying CDK mint, for serving the standard Cashu API.
-    pub fn mint(&self) -> &Mint {
-        &self.mint
+    /// Active keyset id and public keys for `unit`.
+    pub fn active_keyset(&self, unit: &CurrencyUnit) -> Option<(Id, &Keys)> {
+        let id = self.active.get(unit)?;
+        self.keysets.get(id).map(|ks| (*id, &ks.keys))
+    }
+
+    /// Public keys of any keyset this mint knows.
+    pub fn keys(&self, id: &Id) -> Option<&Keys> {
+        self.keysets.get(id).map(|ks| &ks.keys)
+    }
+
+    /// Issue `sat` ecash for already-received collateral.
+    ///
+    /// Stand-in for a Lightning deposit flow: only call this after payment
+    /// has been verified.
+    pub async fn issue_collateral(
+        &self,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let sum = self.check_outputs(&outputs, &CurrencyUnit::Sat)?;
+        if sum == 0 {
+            return Err(Error::Empty);
+        }
+        Ok(self.signatory.blind_sign(outputs).await?)
     }
 
     /// The oracle's attestation public key (x-only).
-    pub fn oracle_pubkey(&self) -> cdk::secp256k1::XOnlyPublicKey {
+    pub fn oracle_pubkey(&self) -> XOnlyPublicKey {
         self.oracle_key.x_only_public_key().0
     }
 
@@ -135,12 +199,13 @@ impl OracleMint {
     ) -> Result<(Vec<BlindSignature>, Vec<BlindSignature>), Error> {
         let state = self.open_market(epoch)?;
         let amount = self.verify_inputs(&inputs, &CurrencyUnit::Sat).await?;
-        self.verify_outputs(&up_outputs, &state.market.unit(Outcome::Up), amount)?;
-        self.verify_outputs(&down_outputs, &state.market.unit(Outcome::Down), amount)?;
+        self.expect_outputs(&up_outputs, &state.market.unit(Outcome::Up), amount)?;
+        self.expect_outputs(&down_outputs, &state.market.unit(Outcome::Down), amount)?;
+        unique_outputs(up_outputs.iter().chain(&down_outputs))?;
 
         self.spend(inputs).await?;
-        let up = self.mint.blind_sign(up_outputs).await?;
-        let down = self.mint.blind_sign(down_outputs).await?;
+        let up = self.signatory.blind_sign(up_outputs).await?;
+        let down = self.signatory.blind_sign(down_outputs).await?;
         Ok((up, down))
     }
 
@@ -165,12 +230,12 @@ impl OracleMint {
                 got: down,
             });
         }
-        self.verify_outputs(&outputs, &CurrencyUnit::Sat, up)?;
+        self.expect_outputs(&outputs, &CurrencyUnit::Sat, up)?;
 
         let mut all = up_inputs;
         all.extend(down_inputs);
         self.spend(all).await?;
-        Ok(self.mint.blind_sign(outputs).await?)
+        Ok(self.signatory.blind_sign(outputs).await?)
     }
 
     /// Resolve a market from on-chain data and sign an attestation.
@@ -179,8 +244,7 @@ impl OracleMint {
         epoch: u32,
         source: &S,
     ) -> Result<Attestation, Error> {
-        let state = self.open_market(epoch)?;
-        let market = state.market;
+        let market = self.open_market(epoch)?.market;
         let start = source.difficulty_at(market.start_height()).await?;
         let next = source.difficulty_at(market.resolution_height()).await?;
         let outcome = market.outcome(start, next);
@@ -215,10 +279,10 @@ impl OracleMint {
             .verify_inputs(&inputs, &state.market.unit(att.outcome))
             .await?;
         let payout = amount - self.redemption_fee(amount);
-        self.verify_outputs(&outputs, &CurrencyUnit::Sat, payout)?;
+        self.expect_outputs(&outputs, &CurrencyUnit::Sat, payout)?;
 
         self.spend(inputs).await?;
-        Ok(self.mint.blind_sign(outputs).await?)
+        Ok(self.signatory.blind_sign(outputs).await?)
     }
 
     fn open_market(&self, epoch: u32) -> Result<&MarketState, Error> {
@@ -232,23 +296,58 @@ impl OracleMint {
         Ok(state)
     }
 
-    /// Check signatures and unit of `inputs`; return their total.
+    /// Check keysets, uniqueness and signatures of `inputs`; return their total.
     async fn verify_inputs(&self, inputs: &Proofs, unit: &CurrencyUnit) -> Result<u64, Error> {
         if inputs.is_empty() {
             return Err(Error::Empty);
         }
-        let v = self.mint.verify_inputs(inputs).await?;
-        if v.amount.unit() != unit {
-            return Err(Error::WrongUnit {
-                expected: unit.clone(),
-                got: v.amount.unit().clone(),
-            });
+        let mut seen = HashSet::new();
+        let mut total = 0u64;
+        for p in inputs {
+            let ks = self
+                .keysets
+                .get(&p.keyset_id)
+                .ok_or(Error::BadKeyset(p.keyset_id))?;
+            if &ks.unit != unit {
+                return Err(Error::WrongUnit {
+                    expected: unit.clone(),
+                    got: ks.unit.clone(),
+                });
+            }
+            if !seen.insert(p.secret.clone()) {
+                return Err(Error::Duplicate);
+            }
+            total += u64::from(p.amount);
         }
-        Ok(v.amount.value())
+        self.signatory.verify_proofs(inputs.clone()).await?;
+        Ok(total)
     }
 
-    /// Check unit and total of `outputs`.
-    fn verify_outputs(
+    /// Check keysets and uniqueness of `outputs`; return their total.
+    fn check_outputs(&self, outputs: &[BlindedMessage], unit: &CurrencyUnit) -> Result<u64, Error> {
+        let mut total = 0u64;
+        for o in outputs {
+            let ks = self
+                .keysets
+                .get(&o.keyset_id)
+                .ok_or(Error::BadKeyset(o.keyset_id))?;
+            if !ks.active || ks.is_expired() {
+                return Err(Error::BadKeyset(o.keyset_id));
+            }
+            if &ks.unit != unit {
+                return Err(Error::WrongUnit {
+                    expected: unit.clone(),
+                    got: ks.unit.clone(),
+                });
+            }
+            total += u64::from(o.amount);
+        }
+        unique_outputs(outputs)?;
+        Ok(total)
+    }
+
+    /// Like [`Self::check_outputs`], and require a non-empty exact total.
+    fn expect_outputs(
         &self,
         outputs: &[BlindedMessage],
         unit: &CurrencyUnit,
@@ -257,32 +356,24 @@ impl OracleMint {
         if outputs.is_empty() {
             return Err(Error::Empty);
         }
-        let v = self.mint.verify_outputs(outputs)?;
-        if v.amount.unit() != unit {
-            return Err(Error::WrongUnit {
-                expected: unit.clone(),
-                got: v.amount.unit().clone(),
-            });
-        }
-        if v.amount.value() != expected {
-            return Err(Error::Unbalanced {
-                expected,
-                got: v.amount.value(),
-            });
+        let got = self.check_outputs(outputs, unit)?;
+        if got != expected {
+            return Err(Error::Unbalanced { expected, got });
         }
         Ok(())
     }
 
     /// Mark proofs spent in one transaction; fails if any was seen before.
     ///
-    /// TODO: this skips CDK's swap saga (pending state, recovery after a crash
-    /// between spending and signing) and does not store blind signatures for
-    /// NUT-09 restore. Port these operations onto a saga before real funds.
+    /// TODO: no pending state or crash recovery between spending and
+    /// signing, and blind signatures aren't stored for NUT-09 restore. Port
+    /// these operations onto a saga, as CDK's swap does, before real funds.
     async fn spend(&self, proofs: Proofs) -> Result<(), Error> {
+        use cdk_common::database::MintDatabase;
+
         let total = proofs.total_amount()?;
         let ys = proofs.ys()?;
-        let db = self.mint.localstore();
-        let mut tx = db.begin_transaction().await?;
+        let mut tx = self.db.begin_transaction().await?;
         tx.add_proofs(
             proofs,
             None,
@@ -291,8 +382,21 @@ impl OracleMint {
         .await
         .map_err(|_| Error::AlreadySpent)?;
         let mut acquired = tx.get_proofs(&ys).await?;
-        Mint::update_proofs_state(&mut tx, &mut acquired, State::Spent).await?;
+        check_state_transition(acquired.state, State::Spent).map_err(|_| Error::AlreadySpent)?;
+        tx.update_proofs_state(&mut acquired, State::Spent)
+            .await
+            .map_err(|_| Error::AlreadySpent)?;
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn unique_outputs<'a>(outputs: impl IntoIterator<Item = &'a BlindedMessage>) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for o in outputs {
+        if !seen.insert(o.blinded_secret) {
+            return Err(Error::Duplicate);
+        }
+    }
+    Ok(())
 }
