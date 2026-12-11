@@ -1,4 +1,4 @@
-# cachu-oracle
+# oracular
 
 An **oracle-mint** is a [Cashu](https://cashu.space) mint that defines events, issues YES and NO claims against deposited collateral, resolves outcomes, and redeems winning claims for a fee.
 
