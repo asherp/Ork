@@ -1,0 +1,91 @@
+#![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
+
+pub mod attestation;
+pub mod buckets;
+pub mod difficulty;
+pub mod market;
+pub mod oracle;
+
+pub use attestation::Attestation;
+pub use buckets::BucketScheme;
+pub use difficulty::{DifficultySource, StaticDifficulty};
+pub use market::{Market, Span};
+pub use oracle::{OracleConfig, OracleMint};
+
+/// Re-export of the CDK crates this crate is built on.
+pub use {cdk_common, cdk_signatory};
+
+/// Errors from oracle-mint operations.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// No market for this span.
+    #[error("unknown market {0:?}")]
+    UnknownMarket(Span),
+    /// Market already resolved; split and merge are closed.
+    #[error("market {0:?} is already resolved")]
+    AlreadyResolved(Span),
+    /// Market not resolved yet; redemption is closed.
+    #[error("market {0:?} is not resolved yet")]
+    NotResolved(Span),
+    /// Span ends before it starts.
+    #[error("bad span {0}..={1}")]
+    BadSpan(u32, u32),
+    /// Invalid bucket edges.
+    #[error("bad bucket edges: {0}")]
+    BadEdges(String),
+    /// Invalid compact target.
+    #[error("bad nBits {0:#010x}")]
+    BadBits(u32),
+    /// Split or merge didn't supply exactly one entry per bucket.
+    #[error("expected a complete set of {expected} buckets, got {got}")]
+    WrongSetSize {
+        /// Buckets in the market.
+        expected: usize,
+        /// Entries supplied.
+        got: usize,
+    },
+    /// Difficulty data for a height is missing.
+    #[error("block {0} is not available")]
+    BlockNotAvailable(u32),
+    /// Inputs or outputs were empty.
+    #[error("no inputs or outputs")]
+    Empty,
+    /// Inputs or outputs in the wrong unit.
+    #[error("expected unit {expected}, got {got}")]
+    WrongUnit {
+        /// Required unit.
+        expected: cdk_common::nuts::CurrencyUnit,
+        /// Unit supplied.
+        got: cdk_common::nuts::CurrencyUnit,
+    },
+    /// Amounts don't balance.
+    #[error("unbalanced: expected {expected}, got {got}")]
+    Unbalanced {
+        /// Required amount.
+        expected: u64,
+        /// Amount supplied.
+        got: u64,
+    },
+    /// Keyset is unknown, inactive, or expired.
+    #[error("unknown or inactive keyset {0}")]
+    BadKeyset(cdk_common::nuts::Id),
+    /// The same input or output appears twice.
+    #[error("duplicate inputs or outputs")]
+    Duplicate,
+    /// Inputs were already spent.
+    #[error("proofs already spent")]
+    AlreadySpent,
+    /// Attestation signature did not verify.
+    #[error("attestation signature is invalid")]
+    BadAttestation,
+    /// Error from CDK.
+    #[error(transparent)]
+    Cdk(#[from] cdk_common::Error),
+    /// Error from the CDK database layer.
+    #[error(transparent)]
+    Database(#[from] cdk_common::database::Error),
+    /// Error from Cashu NUT-00 types.
+    #[error(transparent)]
+    Nut00(#[from] cdk_common::nuts::nut00::Error),
+}

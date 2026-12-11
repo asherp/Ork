@@ -1,0 +1,26 @@
+[package]
+name = "ork"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Oracle-mint on CDK: a Cashu mint that issues fully backed claims on Bitcoin difficulty changes over epoch spans and publishes signed resolutions"
+license = "MIT OR Apache-2.0"
+authors = ["Ork contributors"]
+repository = "https://github.com/asherp/ork"
+homepage = "https://github.com/asherp/ork"
+readme = "README.md"
+keywords = ["cashu", "ecash", "bitcoin", "oracle", "prediction-market"]
+categories = ["cryptography::cryptocurrencies"]
+exclude = [".github/", "target/"]
+
+[dependencies]
+cdk-common = { version = "0.18.7", default-features = false, features = ["mint"] }
+cdk-signatory = { version = "0.18.7", default-features = false }
+cdk-sqlite = { version = "0.18.7", default-features = false, features = ["mint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
