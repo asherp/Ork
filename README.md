@@ -33,11 +33,11 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 
 Markets are on Bitcoin **difficulty change** over a span of epochs.
 
-- A span is epochs `start..=end` (a single epoch is a span of one). Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`.
-- The outcome is the log change `r = ln(D(end) / D(start))`, where `D(start)` is the difficulty of block `start * 2016` and `D(end)` that of block `(end + 1) * 2016`. Logs add, so a span's `r` is the sum of its epochs' `r`, and one set of edges means the same thing for any epoch.
+- Markets are named by the epoch whose difficulty they predict. Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`, and its difficulty is set by block `n * 2016`, so the market on epoch `n` resolves when epoch `n` starts. During epoch 485, the next market is `e486`.
+- A span predicts epochs `start..=end` (a single epoch is a span of one). The outcome is the log change `r = ln(D(end) / D(start - 1))`, where `D(start - 1)` is the difficulty of block `(start - 1) * 2016` and `D(end)` that of block `end * 2016`. Logs add, so a span's `r` is the sum of its epochs' `r`, and one set of edges means the same thing for any epoch.
 - **Buckets** are set once, as edges in log basis points (for example `[-500, -100, 100, 500]`, about ±1% and ±5%), and apply to every market. Longer spans can get their own wider edges. A value exactly on an edge falls in the lower bucket. UP/DOWN is a single edge at 0, where a flat retarget resolves DOWN.
 - Settlement is exact integer math on the block headers' `nBits`: each edge is precomputed as a fixed-point `exp(r)` multiplier, so every machine gets the same bucket.
-- Collateral is `sat` ecash. Every (span, bucket) pair has its own keyset, with custom units such as `e458_b3` or `e458-460_b0`, so claims are ordinary Cashu proofs.
+- Collateral is `sat` ecash. Every (span, bucket) pair has its own keyset, with custom units such as `e486_b3` or `e486-488_b0`, so claims are ordinary Cashu proofs.
 - Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation` carrying both `nBits` values, `r`, the edges and the winning bucket, so anyone can check it against the chain.
 
 | Operation | When | In | Out |
@@ -47,7 +47,7 @@ Markets are on Bitcoin **difficulty change** over a span of epochs.
 | `resolve` | once the span's end block is final | on-chain `nBits` | signed `Attestation`; the market's keysets retire |
 | `redeem` | after resolution | N claims in the winning bucket | N sat minus the redemption fee |
 
-Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP endpoints for the operations above, persistent storage for attestations and their publication, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Hashrate-backed collateral (hashu) is a later idea; collateral is a CDK unit, so it can be added as another unit.
+Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP endpoints for the operations above, persistent storage for attestations and their publication, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Hashrate-backed collateral (hashu) is a later idea; collateral is a CDK unit, so it can be added as another unit. A hashu-backed market on epoch `n` would pay out in hashu's epoch-`n` keyset (`Span::hashu_epoch`), which unlocks at the same block the market resolves.
 
 ### Build and test
 

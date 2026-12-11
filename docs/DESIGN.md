@@ -7,14 +7,22 @@ two differ, the difference is called out.
 
 ## 1. Outcome
 
-A market is a span of difficulty epochs `start..=end` (a single epoch is a
-span of one). Epoch `n` is blocks `n * 2016 .. (n + 1) * 2016 - 1`.
+A market is named by the epoch whose difficulty it predicts. Epoch `n` is
+blocks `n * 2016 .. (n + 1) * 2016 - 1`, and its difficulty `D(n)` is set
+by its first block, `n * 2016`. So the market on epoch `n` resolves when
+epoch `n` starts. In epoch 485, the next market is "486": it resolves at
+block `486 * 2016`.
+
+A span market predicts epochs `start..=end` (a single epoch is a span of
+one) and covers the retargets that set each of them:
 
 ```
-r = ln(D(end) / D(start))
-D(start) = difficulty of block start * 2016
-D(end)   = difficulty of block (end + 1) * 2016   (first block after the span's last retarget)
+r = ln(D(end) / D(start - 1))
+D(start - 1) = difficulty of block (start - 1) * 2016   (baseline: the epoch before the span)
+D(end)       = difficulty of block end * 2016           (the last predicted epoch; resolves here)
 ```
+
+Spans start at epoch 1 or later, since epoch 0 has no baseline.
 
 - Log changes add: a span's `r` is the sum of its epochs' `r`.
 - The retarget cap bounds each epoch's `r` to `±ln 4`, so a span of `k`
@@ -47,7 +55,7 @@ Complete-set issuance, as in PR 1:
 |-----------|------|----|-----|
 | `split` | before resolution | N units of collateral | N tokens of every bucket |
 | `merge` | before resolution | N tokens of every bucket | N units of collateral |
-| `resolve` | once block `(end + 1) * 2016` is final | chain headers | signed attestation of `D(start)`, `D(end)`, `r`, edges, winning bucket |
+| `resolve` | once block `end * 2016` is final | chain headers | signed attestation of `D(start - 1)`, `D(end)`, `r`, edges, winning bucket |
 | `redeem` | after resolution | N winning tokens | N units of collateral minus the fee |
 
 - Losing tokens are worth 0. All of the market's keysets retire at
@@ -65,7 +73,7 @@ Complete-set issuance, as in PR 1:
 Follow hashu's pattern instead of PR 1's custom unit per keyset:
 
 - **One fixed Cashu unit** for all bucket tokens. Generic wallets
-  understand one unit; PR 1's per-market units (`e458-460_b3`) would show
+  understand one unit; PR 1's per-market units (`e486-488_b3`) would show
   up as dozens of currencies.
 - **Bucket keysets are inactive.** Generic wallets only issue into and
   display active keysets, so they hide bucket tokens rather than adding
@@ -114,35 +122,36 @@ delivered while the network mines epoch `N`. Future-epoch keysets are
 derived from the seed, stay inactive, and allow same-keyset swaps until
 their epoch starts.
 
-**Timing.** Market `(start, end)` resolves at block `(end + 1) * 2016`,
-which is the first block of hashu epoch `end + 1`. So the market is backed
-only by hashu vouchers **dated to epoch `end + 1`**: the collateral
-becomes redeemable at the moment the market resolves, and is delivered at
-exactly the difficulty `D(end)` that settled it. Delivery and resolution
-line up by block height, not by wall clock.
+**Timing.** Market `(start, end)` resolves at block `end * 2016`, the
+first block of epoch `end`, so it is backed only by hashu vouchers **dated
+to epoch `end`**. The market and its keyset share one number: a miner
+hedging epoch 486 buys the 486 market and is paid in epoch-486 hashu. The
+collateral becomes redeemable at the moment the market resolves, and is
+delivered at exactly the difficulty `D(end)` that settled it. Delivery and
+resolution line up by block height, not by wall clock. In code this is
+`Span::hashu_epoch()`.
 
-> Indexing note: the discussion said "the keyset of epoch `end`". With the
-> definition in section 1 (`D(end)` read at the first block *after* the
-> span), the aligned hashu epoch is `end + 1`. If we instead define a
-> market by the epoch whose difficulty it settles on, the two numberings
-> agree. Pick one before building.
+> Indexing (decided 2026-12-11): markets are labelled by the epoch whose
+> difficulty they predict, so market `n` is backed by hashu keyset `n`.
+> PR 1 had labelled them by the epoch before, which made the aligned hashu
+> epoch `end + 1`.
 
 Consequences:
 
 - Bucket tokens are **conditional forward hashrate**: "N TiH delivered
-  during epoch `end + 1`, if `r` lands in bucket b".
+  during epoch `end`, if `r` lands in bucket b".
 - Before resolution, the oracle's collateral is future-epoch vouchers. It
   holds them and pays them out with same-keyset swaps at the hashu mint,
   which hashu already allows.
 - Hashu sells at most 52 epochs ahead (`MAX_EPOCHS_AHEAD`), which caps how
   far out hashu-backed markets can be listed.
-- Unredeemed winners after epoch `end + 1` ends: the collateral becomes
+- Unredeemed winners after epoch `end` ends: the collateral becomes
   expired hashu vouchers, which hashu converts 1:1 into a later epoch (or
   into its expired-epoch pool, if configured). The oracle should redeem
   late winners in whatever hashu then gives it.
 - **Correlation.** A TiH's expected sat value is about
   `(subsidy + fees) / (D * 2^32)` per hash, so a voucher mined at `D(end)`
-  is worth roughly `e^(-r)` times one mined at `D(start)`. The payout's sat
+  is worth roughly `e^(-r)` times one mined at `D(start - 1)`. The payout's sat
   value falls when difficulty rises. Anyone pricing these tokens in sats
   has to account for that; for a holder who wants hashrate, the payout is
   exactly what they need, and miners hedging difficulty get a payout that
@@ -161,7 +170,8 @@ Consequences:
 4. **Sat-mint collateral in parallel.** Run sat-denominated pools (tokens
    from ordinary sat mints) alongside hashu pools from the start, or hashu
    only first?
-5. **Epoch indexing** for hashu backing (section 6 note).
+5. ~~**Epoch indexing** for hashu backing.~~ Decided: market `n` is
+   backed by hashu keyset `n` (section 6).
 6. **Collateral mint failure.** What the oracle publishes, and whether it
    freezes `split` for that pool, if an accepted mint goes offline.
 7. **PR 1 changes.** Moving from per-market units to one fixed unit with

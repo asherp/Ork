@@ -18,11 +18,11 @@ const BITS_UP3: u32 = 0x1702_ea85;
 const BITS_UP10: u32 = 0x1702_ba2e;
 
 fn span() -> Span {
-    Span::epoch(458)
+    Span::epoch(486).unwrap()
 }
 
 fn multi() -> Span {
-    Span::new(458, 460).unwrap()
+    Span::new(486, 488).unwrap()
 }
 
 async fn setup() -> OracleMint {
@@ -153,6 +153,15 @@ async fn split_merge_resolve_redeem() {
         .unwrap_err();
     assert!(matches!(err, Error::NotResolved(_)), "{err:?}");
 
+    // The epoch-486 market can't resolve until epoch 486's first block,
+    // which sets its difficulty, exists.
+    let early = StaticDifficulty::from_pairs([(485 * 2016, BITS_START)]);
+    let err = om.resolve(&span, &early).await.unwrap_err();
+    assert!(
+        matches!(err, Error::BlockNotAvailable(h) if h == 486 * 2016),
+        "{err:?}"
+    );
+
     // Difficulty rose ~3%: bucket 3 (+1% .. +5%) wins.
     let source = StaticDifficulty::from_pairs([
         (span.start_height(), BITS_START),
@@ -160,6 +169,9 @@ async fn split_merge_resolve_redeem() {
     ]);
     let att = om.resolve(&span, &source).await.unwrap();
     assert_eq!(att.bucket, 3);
+    // Baseline is epoch 485's difficulty; the outcome is epoch 486's.
+    assert_eq!(att.start_height, 485 * 2016);
+    assert_eq!(att.end_height, 486 * 2016);
     assert!(
         (28_000..29_000).contains(&att.log_change_ppm),
         "{}",
