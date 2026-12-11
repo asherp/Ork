@@ -1,0 +1,337 @@
+# Running ork entirely over Nostr
+
+Status: draft for review. Nothing here is implemented. This note proposes
+how an ork oracle can run with **no HTTP server**: no domain, no TLS
+certificate, no open port. The oracle is a process holding a Nostr key that
+talks to relays, and everything a user needs (what markets exist, their
+keys, the mint operations, and the signed outcomes) travels as Nostr
+events.
+
+It builds on [DESIGN.md](DESIGN.md) (markets, keysets, collateral pools)
+and is written for a general-purpose oracle: Bitcoin difficulty is the
+first example, not the only event type.
+
+## 1. Goals and non-goals
+
+Goals:
+
+- An operator can run an oracle from a laptop or a home server behind NAT.
+  Relays are the only public surface.
+- A user can discover an oracle, check its track record, read its markets
+  and keysets, split, merge, swap and redeem, all through relays.
+- Everything public is signed by one identity, so the track record is
+  portable across relays and nobody needs to trust a website.
+- Mint operations reuse the Cashu NUT JSON bodies unchanged, so the same
+  handlers serve any transport (Nostr now, HTTP later if wanted).
+
+Non-goals:
+
+- Making other mints speak Nostr. The oracle is a **client** of its
+  collateral mints (DESIGN.md section 5) and reaches them over whatever
+  they speak, usually HTTPS. Outbound HTTP is fine; what goes away is the
+  oracle's own server.
+- A trading venue. As before, claims change hands peer to peer.
+
+## 2. What exists today (December 2026)
+
+Checked on the web and in hashu on 2026-12-11:
+
+| Convention | Status | What ork takes from it |
+|---|---|---|
+| NIP-01 / NIP-44 v2 / NIP-59 / NIP-17 | merged | signing, encryption, gift wraps, DMs |
+| NIP-47 (Nostr Wallet Connect) | merged | request/response pattern: kinds 23194/23195, NIP-44 content `{method, params}` → `{result_type, error, result}`, `p`/`e`/`encryption`/`expiration` tags, an info event (13194) listing capabilities |
+| NIP-87 (ecash mint discovery) | merged | kind 38172 mint announcement (`d` = mint pubkey, `u` = how to connect, `nuts`, `n` = network) and 38000 recommendations. hashu already publishes both (`hashu-mint/src/discovery.rs`) |
+| NIP-60 / NIP-61 (Nostr wallets, nutzaps) | merged | wallets keep proofs and mint lists on relays; ork's bucket tokens are ordinary proofs, so such wallets can store them |
+| NUT-18 payment requests, `nostr` transport | merged | NIP-17 DM delivery of `{id, memo, mint, unit, proofs}`; hashu issue #204 plans to accept it |
+| NIP-88 (DLC oracle announcement 88 / attestation 89) | **open PR, not merged** (nips #1658, #1681) | shows prior art for oracle events on Nostr; its content is DLC TLV with pre-committed nonces, which ork's attestation is not |
+| A NUT for "mint API over Nostr" | **none found** | there is no standard Nostr transport for the mint API; individual projects sketch their own (for example a `nostr://` mint transport spec in MakePrisms/maxplayerai PR 1084, which I could not read: the fetch service was rate-limited) |
+
+So the discovery and DM layers are standard, oracle events have only an
+unmerged proposal, and the mint request/response layer has no standard.
+This note fills the last two with ork-specific kinds, shaped so they could
+be proposed upstream later.
+
+## 3. Identity
+
+One Nostr key, the **oracle key**, signs everything public: profile,
+announcement, market definitions, keysets, attestations.
+
+- Today the attestation key (`OracleMint::oracle_pubkey`, BIP-340 x-only)
+  is already a valid Nostr key. **Proposal: make them the same key.** The
+  oracle's npub then *is* its track record: every attestation event it ever
+  signed is findable by author.
+- The Cashu keyset seed stays separate (as in hashu, where the receipt key
+  and the mint keys are different scalars). Losing or rotating one must not
+  affect the other.
+- Kind 0 profile (with NIP-24 `bot: true`) so ordinary clients show the
+  oracle by name.
+- Kind 10002 (NIP-65) lists the relays the oracle reads and writes. Clients
+  send requests to those relays.
+
+## 4. Public events
+
+All public data is signed, plain JSON in `content`, with tags for relay
+filtering. Kind numbers below are **placeholders** (marked `K_*`) until we
+agree on them; see section 9.
+
+### 4.1 Oracle announcement (NIP-87, kind 38172)
+
+Reuse NIP-87 so existing mint finders list the oracle:
+
+- `d` = the oracle's NUT-06 pubkey.
+- `u` = `nostr:<nprofile>` (oracle key + relays) instead of an `https://`
+  URL. This is the one non-standard bit: NIP-87 expects a URL. Clients that
+  don't understand it simply can't connect, which is correct.
+- `nuts` = supported NUTs, `n` = network, `t` = `ork`.
+- `content` = NUT-06 mint info JSON, plus an `ork` object: protocol
+  version, accepted collateral mints, fee schedule, event types offered.
+
+The oracle also publishes a kind 38000 recommendation for each **accepted
+collateral mint**. That makes its collateral list public and machine
+readable with an existing NIP.
+
+### 4.2 Market (event) definition (`K_MARKET`, addressable 3xxxx)
+
+One addressable event per market, `d` = market id (for difficulty,
+`e486-488`).
+
+```json
+{
+  "version": 1,
+  "event_type": "btc-difficulty",
+  "title": "Bitcoin difficulty change, epochs 486..=488",
+  "outcomes": ["< -5%", "-5%..-1%", "-1%..+1%", "+1%..+5%", ">= +5%"],
+  "resolution": { "type": "btc-difficulty", "span": [486, 488], "edges_lbp": [-500, -100, 100, 500] },
+  "resolves_at": { "block_height": 983808 },
+  "pools": [
+    { "pool": "<collateral mint url or nprofile>|TiH|486",
+      "keysets": ["00ab…", "00cd…", "…one per outcome…"] }
+  ]
+}
+```
+
+- The generic part is `outcomes`, `resolves_at` and `pools`. The
+  `resolution` object is event-type specific: difficulty uses span and
+  edges; another event type brings its own rules. (The parallel
+  "general-purpose oracle" work is splitting the core from the difficulty
+  example; this schema should follow whatever core types that work lands.)
+- Tags: `t` = event type, `k` = `K_KEYSET` with one `a` tag per keyset
+  event, `expiration` not set (the definition stays after resolution so
+  attestations can point at it).
+- Being addressable, the operator *could* edit a market after users bought
+  claims. Clients must pin the event id they bought against, and the
+  attestation (4.4) commits to that id, so an edit is visible.
+
+### 4.3 Keysets (`K_KEYSET`, addressable 3xxxx)
+
+One addressable event per keyset, `d` = keyset id, `content` = the NUT-01
+`keys` object (`{"id", "unit", "keys": {amount: pubkey}}`), plus
+`active`/`final_expiry` per NUT-02.
+
+- Keysets are derived from the seed, so future markets' keys can be
+  published long before they open (useful for hashu-backed markets listed
+  up to 52 epochs ahead).
+- A keyset with 64 amounts is about 5 KB of JSON; separate events keep each
+  well under relay size limits even for markets with many outcomes.
+- A client checks that the keyset id it computes from the keys (NUT-02
+  derivation) matches `d`. The oracle can't later swap keys under an id.
+- Retirement at resolution is a republish with `active: false`.
+
+### 4.4 Attestation (`K_ATTESTATION`, **regular** 1xxx)
+
+The resolution of a market. **Regular, not replaceable**: relays keep
+every one, so the oracle cannot quietly rewrite history.
+
+- `content` = today's `Attestation` JSON, unchanged: it still carries its
+  own BIP-340 signature over the `ork/attestation/v2` canonical message,
+  so it verifies without Nostr (copy it into an email and it still checks).
+  With the shared key (section 3), the inner and outer signatures are by
+  the same key.
+- Tags: `a` = the market's address, `e` = the exact market event id the
+  attestation is for, `t` = event type, `outcome` = winning index,
+  `block` (for difficulty) = the resolving height.
+- **Equivocation is provable.** Two attestations by the same key for the
+  same market with different outcomes are a public, signed fraud proof.
+  Clients should query several relays and alert on a conflict.
+- Track record = `{"kinds":[K_ATTESTATION], "authors":[oracle]}`. Each
+  can be re-verified against block headers by anyone.
+
+### 4.5 Optional: reserves (`K_RESERVES`, replaceable 1xxxx)
+
+Per pool: outstanding complete sets, collateral held at the source mint,
+redeemed and unredeemed winners. Not a proof (the oracle could lie about
+holdings) but cheap to publish and a hook for a real proof of reserves
+later.
+
+### 4.6 Optional: DLC compatibility (NIP-88)
+
+If NIP-88 lands, an oracle could also publish DLC-style announcements
+(with pre-committed nonces) so the same outcomes settle DLCs. That needs a
+different signing scheme (adaptor-friendly, nonce committed in advance),
+so it's an add-on, not a replacement for 4.4.
+
+## 5. Mint operations over Nostr
+
+### 5.1 Pattern: NIP-47-style encrypted request/response
+
+Every operation is one request and one response, both **ephemeral**
+events (kinds 2xxxx, not stored by relays), content encrypted with
+NIP-44 v2.
+
+Request (`K_REQ`, by the client):
+
+```
+tags:    ["p", <oracle pubkey>], ["encryption", "nip44_v2"], ["expiration", <now + 60>]
+content: nip44({ "method": "v1/swap", "params": <NUT-03 SwapRequest JSON> })
+```
+
+Response (`K_RESP`, by the oracle):
+
+```
+tags:    ["p", <client pubkey>], ["e", <request id>]
+content: nip44({ "result_type": "v1/swap", "result": <NUT JSON> | null,
+                 "error": { "code": <NUT error code>, "detail": "…" } | null })
+```
+
+`method` names mirror the NUT HTTP paths, so the mapping to existing
+handlers is mechanical:
+
+| method | body | notes |
+|---|---|---|
+| `v1/info` | — | also published (4.1), kept for clients that want it fresh |
+| `v1/keys`, `v1/keys/{id}`, `v1/keysets` | — | also published (4.3) |
+| `v1/swap` | NUT-03 | same-keyset only (DESIGN.md section 4) |
+| `v1/checkstate` | NUT-07 | |
+| `v1/restore` | NUT-09 | |
+| `ork/v1/split` | collateral token + outputs per outcome | DESIGN.md section 3 |
+| `ork/v1/merge` | one input set per outcome + collateral outputs or a payout request | |
+| `ork/v1/redeem` | winning proofs + payout | |
+
+No mint/melt quotes (NUT-04/05): the oracle takes no Lightning
+(DESIGN.md section 5).
+
+### 5.2 Why this and not DMs or a DVM
+
+- **Ephemeral beats gift-wrapped DMs (NIP-17) for RPC.** Gift wraps are
+  stored by relays and back-dated up to two days, so they need dedup and
+  carry bearer data in long-lived storage. Ephemeral events vanish once
+  delivered, which suits a blind-signature exchange. DMs stay useful for
+  human messages and for NUT-18 payments (5.5).
+- **NIP-47's shape is already familiar** to wallet developers and has a
+  stable error envelope. We reuse the shape with our own kinds, since NWC
+  kinds mean "Lightning wallet" to existing apps.
+- **NIP-90 (DVMs)** is built around paid jobs and public results; a poor
+  fit for private, synchronous mint calls.
+
+### 5.3 Privacy
+
+- Clients use a **fresh key per request** (or per session). Relays then
+  see "someone asked the oracle something", not who. This matches Cashu's
+  model of anonymous HTTP clients.
+- Content is NIP-44 encrypted to the oracle's key; only kind, size, `p` and
+  timing leak. Clients can pad requests (NIP-44 already pads to buckets).
+- The response is encrypted to the request's key, so only the requester
+  can read blind signatures or payout tokens.
+
+### 5.4 Reliability and replay
+
+Ephemeral events are fire-and-forget: if the oracle is offline the request
+is lost, and a relay could deliver a request twice. Both are handled by
+making operations **idempotent**, which Cashu already is:
+
+- Swap/split/merge/redeem with the same inputs and outputs: the oracle
+  caches the response by request hash (as NUT-19 does for HTTP) and replays
+  it. A second execution would fail anyway (inputs spent), so the cache
+  just turns that failure into the original success.
+- Client: send to all the oracle's relays, wait for the first matching
+  `e`-tagged response, retry the identical request after a timeout. Never
+  re-blind on retry, or the cache misses.
+- Requests carry `expiration` (NIP-40); the oracle ignores expired ones.
+
+### 5.5 Deposits from ordinary wallets (NUT-18)
+
+A generic wallet can't produce outputs for every outcome keyset, so it
+can't call `ork/v1/split` itself. Two options, both over Nostr:
+
+1. A market-aware wallet (or the ork CLI) does the whole split.
+2. The oracle issues a NUT-18 payment request with a `nostr` transport
+   (`["n","17"]`), a generic wallet pays collateral by NIP-17 DM, and the
+   oracle credits a pending split the user later claims with outputs. This
+   is hashu issue #204's flow; it needs persisted pending requests and a
+   reply DM, as that issue lays out.
+
+Start with (1); (2) comes later if wanted.
+
+### 5.6 Abuse limits
+
+Anyone can publish to the oracle's key, and per-pubkey limits are useless
+against fresh keys. So:
+
+- Hard size cap per request (relays already cap events, typically 64 to
+  128 KB).
+- Cap outputs per request, and charge the normal input fees (NUT-02).
+- Optional NIP-13 proof of work on requests, raised under load and
+  advertised in the announcement.
+- Cheap reads (`info`, `keys`) are answered from the published events;
+  clients should read those instead of asking.
+
+## 6. Collateral from other mints
+
+Unchanged from DESIGN.md section 5, but now without a server:
+
+- The oracle reaches its collateral mints as a CDK wallet client, over
+  HTTPS (or Tor). That is outbound only.
+- The accepted list is public (38000 recommendations, 4.1) and each market
+  names its pool (4.2), so users see the counterparty risk before buying.
+- Payouts (merge, redeem) come back inside the encrypted response as a
+  standard `cashuB` token from the collateral mint. A NIP-60 wallet can
+  store it directly.
+- If a collateral mint itself offers a Nostr transport some day, the oracle
+  can use it; nothing in ork depends on that.
+
+## 7. Wallet side
+
+- CDK's wallet talks to mints through its `MintConnector` trait (HTTP by
+  default). An ork `NostrConnector` implementing that trait for the NUT
+  methods gives any CDK wallet swap/checkstate/restore against the oracle
+  over Nostr, without forking CDK. The `ork/v1/*` methods are extra calls
+  on top.
+- The connection string is the `nostr:nprofile…` from the announcement.
+- Bucket tokens are normal proofs, so NIP-60 wallets store and send them;
+  they just won't value them (inactive keysets, DESIGN.md section 4).
+
+## 8. Implementation plan (after review)
+
+1. Add a `nostr` cargo feature with `nostr` / `nostr-sdk` 0.44 (the
+   versions hashu uses; no protoc). Core types stay transport-free.
+2. `ork::nostr::events`: build and verify announcement, market, keyset and
+   attestation events (pure functions, unit tested; no network).
+3. `ork::nostr::server`: subscribe to `K_REQ` addressed to the oracle,
+   decrypt, dispatch to `OracleMint`, cache by request hash, publish
+   `K_RESP`. Plus a publisher that keeps 4.1 to 4.3 current and posts 4.4
+   on resolution.
+4. `ork::nostr::client` (`NostrConnector`) and an integration test against
+   a local in-process relay (`nostr-relay-builder`), covering split → swap →
+   resolve → redeem with no HTTP anywhere.
+5. A small `ork` binary: `ork run` (oracle), `ork markets`, `ork split`,
+   `ork redeem`.
+
+Each step is its own PR. Steps 2 and 4 depend on the core/example split
+landing first, so they use the generic market types.
+
+## 9. Open questions
+
+1. **One key for Nostr and attestations?** Proposed yes (section 3). The
+   alternative is a separate Nostr key that publishes attestations signed
+   by the attestation key, which is more flexible but splits the identity.
+2. **Kind numbers.** Pick unused numbers now and propose a NIP later, or
+   align with NIP-88 (88/89) even though it's unmerged and DLC-shaped?
+   Proposal: our own numbers, chosen to avoid NIP-88's.
+3. **Ephemeral RPC vs NIP-17 DMs** for mint operations (section 5.2).
+   Proposed: ephemeral, with DMs only for NUT-18 deposits and humans.
+4. **Keep an optional HTTP transport?** The dispatcher makes it cheap.
+   Proposed: Nostr only for now; HTTP later if a wallet needs it.
+5. **NIP-87 `u` as `nostr:nprofile`.** Fine for ork clients, ignored by
+   others. Or skip NIP-87 until it allows non-URL transports?
+6. **Upstream.** Worth proposing the request/response transport as a NUT
+   ("mint API over Nostr") once it works here? It isn't ork-specific.
