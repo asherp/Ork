@@ -2,13 +2,15 @@
 #![warn(missing_docs)]
 
 pub mod attestation;
+pub mod buckets;
 pub mod difficulty;
 pub mod market;
 pub mod oracle;
 
 pub use attestation::Attestation;
+pub use buckets::BucketScheme;
 pub use difficulty::{DifficultySource, StaticDifficulty};
-pub use market::{EpochMarket, Outcome};
+pub use market::{Market, Span};
 pub use oracle::{OracleConfig, OracleMint};
 
 /// Re-export of the CDK crates this crate is built on.
@@ -17,15 +19,32 @@ pub use {cdk_common, cdk_signatory};
 /// Errors from oracle-mint operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// No market for this epoch.
-    #[error("unknown market for epoch {0}")]
-    UnknownMarket(u32),
+    /// No market for this span.
+    #[error("unknown market {0:?}")]
+    UnknownMarket(Span),
     /// Market already resolved; split and merge are closed.
-    #[error("market for epoch {0} is already resolved")]
-    AlreadyResolved(u32),
+    #[error("market {0:?} is already resolved")]
+    AlreadyResolved(Span),
     /// Market not resolved yet; redemption is closed.
-    #[error("market for epoch {0} is not resolved yet")]
-    NotResolved(u32),
+    #[error("market {0:?} is not resolved yet")]
+    NotResolved(Span),
+    /// Span ends before it starts.
+    #[error("bad span {0}..={1}")]
+    BadSpan(u32, u32),
+    /// Invalid bucket edges.
+    #[error("bad bucket edges: {0}")]
+    BadEdges(String),
+    /// Invalid compact target.
+    #[error("bad nBits {0:#010x}")]
+    BadBits(u32),
+    /// Split or merge didn't supply exactly one entry per bucket.
+    #[error("expected a complete set of {expected} buckets, got {got}")]
+    WrongSetSize {
+        /// Buckets in the market.
+        expected: usize,
+        /// Entries supplied.
+        got: usize,
+    },
     /// Difficulty data for a height is missing.
     #[error("block {0} is not available")]
     BlockNotAvailable(u32),

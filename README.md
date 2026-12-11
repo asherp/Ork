@@ -31,19 +31,21 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 
 `oracular` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It is an early scaffold, not ready for real funds.
 
-The first market type is a Bitcoin **difficulty epoch**: will the difficulty go UP or DOWN at the next retarget?
+Markets are on Bitcoin **difficulty change** over a span of epochs.
 
-- Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`.
-- It resolves **UP** if the difficulty of block `(n + 1) * 2016` is strictly greater than that of block `n * 2016`, and **DOWN** otherwise (ties resolve DOWN).
-- Collateral is `sat` ecash. Each side has its own keyset, with custom units such as `e458_up` and `e458_down`, so claims are ordinary Cashu proofs.
-- Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation`, so the oracle's track record can be audited.
+- A span is epochs `start..=end` (a single epoch is a span of one). Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`.
+- The outcome is the log change `r = ln(D(end) / D(start))`, where `D(start)` is the difficulty of block `start * 2016` and `D(end)` that of block `(end + 1) * 2016`. Logs add, so a span's `r` is the sum of its epochs' `r`, and one set of edges means the same thing for any epoch.
+- **Buckets** are set once, as edges in log basis points (for example `[-500, -100, 100, 500]`, about ±1% and ±5%), and apply to every market. Longer spans can get their own wider edges. A value exactly on an edge falls in the lower bucket. UP/DOWN is a single edge at 0, where a flat retarget resolves DOWN.
+- Settlement is exact integer math on the block headers' `nBits`: each edge is precomputed as a fixed-point `exp(r)` multiplier, so every machine gets the same bucket.
+- Collateral is `sat` ecash. Every (span, bucket) pair has its own keyset, with custom units such as `e458_b3` or `e458-460_b0`, so claims are ordinary Cashu proofs.
+- Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation` carrying both `nBits` values, `r`, the edges and the winning bucket, so anyone can check it against the chain.
 
 | Operation | When | In | Out |
 |-----------|------|----|-----|
-| `split` | before resolution | N sat | N UP + N DOWN |
-| `merge` | before resolution | N UP + N DOWN | N sat |
-| `resolve` | once the retarget block exists | on-chain difficulty | signed `Attestation` |
-| `redeem` | after resolution | N winning claims | N sat minus the redemption fee |
+| `split` | before resolution | N sat | a complete set: N of every bucket |
+| `merge` | before resolution | a complete set | N sat |
+| `resolve` | once the span's end block is final | on-chain `nBits` | signed `Attestation`; the market's keysets retire |
+| `redeem` | after resolution | N claims in the winning bucket | N sat minus the redemption fee |
 
 Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP endpoints for the operations above, persistent storage for attestations and their publication, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Hashrate-backed collateral (hashu) is a later idea; collateral is a CDK unit, so it can be added as another unit.
 
@@ -58,7 +60,7 @@ cargo test
 ### Publish to crates.io
 
 ```sh
-git clone https://github.com/asherp/cachu-oracle && cd cachu-oracle
+git clone https://github.com/asherp/oracular && cd oracular
 cargo login            # paste a token from https://crates.io/settings/tokens
 cargo publish --dry-run
 cargo publish

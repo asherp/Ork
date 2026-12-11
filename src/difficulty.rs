@@ -5,30 +5,32 @@ use std::future::Future;
 
 use crate::Error;
 
-/// Something that can report the difficulty in force at a block height.
+/// Something that can report a block's compact target (`nBits`).
 ///
-/// A production source would query a Bitcoin Core node (`getblockhash` +
-/// `getblockheader`) or an Esplora/mempool.space API, and should only answer
-/// once the block is buried deeply enough to rule out a reorg.
+/// Settlement works on `nBits` rather than a floating-point difficulty, so it
+/// is exact. A production source would query a Bitcoin Core node
+/// (`getblockhash` + `getblockheader`, field `bits`) or an Esplora /
+/// mempool.space API, and should only answer once the block is buried deeply
+/// enough to rule out a reorg.
 pub trait DifficultySource {
-    /// Difficulty of the block at `height`, or [`Error::BlockNotAvailable`]
-    /// if it does not exist (or is not yet final).
-    fn difficulty_at(&self, height: u32) -> impl Future<Output = Result<f64, Error>> + Send;
+    /// `nBits` of the block at `height`, or [`Error::BlockNotAvailable`] if it
+    /// does not exist (or is not yet final).
+    fn bits_at(&self, height: u32) -> impl Future<Output = Result<u32, Error>> + Send;
 }
 
-/// Fixed table of heights to difficulties. Useful for tests and replays.
+/// Fixed table of heights to `nBits`. Useful for tests and replays.
 #[derive(Debug, Clone, Default)]
-pub struct StaticDifficulty(pub HashMap<u32, f64>);
+pub struct StaticDifficulty(pub HashMap<u32, u32>);
 
 impl StaticDifficulty {
-    /// Build from `(height, difficulty)` pairs.
-    pub fn from_pairs(pairs: impl IntoIterator<Item = (u32, f64)>) -> Self {
+    /// Build from `(height, nBits)` pairs.
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (u32, u32)>) -> Self {
         Self(pairs.into_iter().collect())
     }
 }
 
 impl DifficultySource for StaticDifficulty {
-    async fn difficulty_at(&self, height: u32) -> Result<f64, Error> {
+    async fn bits_at(&self, height: u32) -> Result<u32, Error> {
         self.0
             .get(&height)
             .copied()

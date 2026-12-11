@@ -1,91 +1,109 @@
-//! Market definitions: one Bitcoin difficulty-adjustment epoch, UP vs DOWN.
+//! Markets: a span of Bitcoin difficulty epochs, settled into log-change buckets.
 
 use cdk_common::nuts::CurrencyUnit;
 use serde::{Deserialize, Serialize};
 
+use crate::buckets::BucketScheme;
+use crate::Error;
+
 /// Blocks per difficulty-adjustment period.
 pub const BLOCKS_PER_EPOCH: u32 = 2016;
 
-/// Which way the difficulty moved at the end of the epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Outcome {
-    /// Difficulty after the retarget is strictly greater than during the epoch.
-    Up,
-    /// Difficulty after the retarget is lower than or equal to the epoch's difficulty.
-    Down,
-}
-
-impl Outcome {
-    /// Stable lowercase label, used in unit names and attestations.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Outcome::Up => "up",
-            Outcome::Down => "down",
-        }
-    }
-
-    /// The other side.
-    pub fn opposite(&self) -> Outcome {
-        match self {
-            Outcome::Up => Outcome::Down,
-            Outcome::Down => Outcome::Up,
-        }
-    }
-}
-
-/// A market on a single difficulty epoch.
+/// An inclusive range of difficulty epochs, `start_epoch..=end_epoch`.
 ///
-/// Epoch `n` covers blocks `n * 2016 .. (n + 1) * 2016`. The difficulty in
-/// force during the epoch is that of its first block; the next difficulty is
-/// that of block `(n + 1) * 2016`, the first block after the retarget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EpochMarket {
-    /// Difficulty epoch index (block height / 2016).
-    pub epoch: u32,
+/// The baseline difficulty is that of the first block of `start_epoch`; the
+/// final difficulty is that of the first block after `end_epoch`'s retarget.
+/// A single-epoch market is a span with `start_epoch == end_epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Span {
+    /// First epoch (block height / 2016).
+    pub start_epoch: u32,
+    /// Last epoch, inclusive.
+    pub end_epoch: u32,
 }
 
-impl EpochMarket {
-    /// Market for epoch `epoch`.
-    pub fn new(epoch: u32) -> Self {
-        Self { epoch }
-    }
-
-    /// Market for the epoch that contains `height`.
-    pub fn containing(height: u32) -> Self {
-        Self::new(height / BLOCKS_PER_EPOCH)
-    }
-
-    /// Stable identifier, e.g. `difficulty-epoch-460`.
-    pub fn id(&self) -> String {
-        format!("difficulty-epoch-{}", self.epoch)
-    }
-
-    /// First block of the epoch.
-    pub fn start_height(&self) -> u32 {
-        self.epoch * BLOCKS_PER_EPOCH
-    }
-
-    /// First block after the retarget; the market resolves once this block exists.
-    pub fn resolution_height(&self) -> u32 {
-        (self.epoch + 1) * BLOCKS_PER_EPOCH
-    }
-
-    /// Cashu unit for one side of this market, e.g. `e460_up`.
-    ///
-    /// Each side gets its own keyset, so claims are ordinary ecash that can
-    /// move peer to peer with any Cashu wallet that supports custom units.
-    pub fn unit(&self, side: Outcome) -> CurrencyUnit {
-        CurrencyUnit::custom(format!("e{}_{}", self.epoch, side.as_str()))
-    }
-
-    /// Resolution rule: UP if and only if the next difficulty is strictly greater.
-    pub fn outcome(&self, start_difficulty: f64, next_difficulty: f64) -> Outcome {
-        if next_difficulty > start_difficulty {
-            Outcome::Up
-        } else {
-            Outcome::Down
+impl Span {
+    /// Span of epochs `start_epoch..=end_epoch`.
+    pub fn new(start_epoch: u32, end_epoch: u32) -> Result<Self, Error> {
+        if end_epoch < start_epoch {
+            return Err(Error::BadSpan(start_epoch, end_epoch));
         }
+        Ok(Self {
+            start_epoch,
+            end_epoch,
+        })
+    }
+
+    /// Single-epoch span.
+    pub fn epoch(epoch: u32) -> Self {
+        Self {
+            start_epoch: epoch,
+            end_epoch: epoch,
+        }
+    }
+
+    /// Single-epoch span for the epoch containing `height`.
+    pub fn containing(height: u32) -> Self {
+        Self::epoch(height / BLOCKS_PER_EPOCH)
+    }
+
+    /// Number of epochs in the span.
+    pub fn len(&self) -> u32 {
+        self.end_epoch - self.start_epoch + 1
+    }
+
+    /// Always false: a span has at least one epoch.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// First block of the span; its difficulty is the baseline.
+    pub fn start_height(&self) -> u32 {
+        self.start_epoch * BLOCKS_PER_EPOCH
+    }
+
+    /// First block after the span's last retarget; the market resolves once
+    /// this block is final.
+    pub fn end_height(&self) -> u32 {
+        (self.end_epoch + 1) * BLOCKS_PER_EPOCH
+    }
+
+    /// Stable identifier, e.g. `e458` or `e458-463`.
+    pub fn id(&self) -> String {
+        if self.start_epoch == self.end_epoch {
+            format!("e{}", self.start_epoch)
+        } else {
+            format!("e{}-{}", self.start_epoch, self.end_epoch)
+        }
+    }
+}
+
+/// A market: a span plus the bucket scheme it settles into.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Market {
+    /// Epochs covered.
+    pub span: Span,
+    /// Bucket edges in log basis points.
+    pub buckets: BucketScheme,
+}
+
+impl Market {
+    /// A market on `span` with `buckets`.
+    pub fn new(span: Span, buckets: BucketScheme) -> Self {
+        Self { span, buckets }
+    }
+
+    /// Cashu unit for bucket `i`, e.g. `e458_b2` or `e458-463_b0`.
+    ///
+    /// Each bucket gets its own keyset, so claims are ordinary ecash that can
+    /// move peer to peer with any Cashu wallet that supports custom units.
+    pub fn unit(&self, bucket: usize) -> CurrencyUnit {
+        CurrencyUnit::custom(format!("{}_b{}", self.span.id(), bucket))
+    }
+
+    /// Units of every bucket, in order. One of each is a complete set.
+    pub fn units(&self) -> Vec<CurrencyUnit> {
+        (0..self.buckets.len()).map(|i| self.unit(i)).collect()
     }
 }
 
@@ -95,17 +113,20 @@ mod tests {
 
     #[test]
     fn heights_and_units() {
-        let m = EpochMarket::containing(925_000);
-        assert_eq!(m.epoch, 458);
-        assert_eq!(m.start_height(), 923_328);
-        assert_eq!(m.resolution_height(), 925_344);
-        assert_eq!(m.unit(Outcome::Up).to_string(), "e458_up");
-    }
+        let s = Span::containing(925_000);
+        assert_eq!(s.start_epoch, 458);
+        assert_eq!(s.start_height(), 923_328);
+        assert_eq!(s.end_height(), 925_344);
+        let m = Market::new(s, BucketScheme::up_down());
+        assert_eq!(m.unit(1).to_string(), "e458_b1");
 
-    #[test]
-    fn ties_resolve_down() {
-        let m = EpochMarket::new(1);
-        assert_eq!(m.outcome(10.0, 10.0), Outcome::Down);
-        assert_eq!(m.outcome(10.0, 10.5), Outcome::Up);
+        let s = Span::new(458, 463).unwrap();
+        assert_eq!(s.len(), 6);
+        assert_eq!(s.end_height(), 464 * 2016);
+        assert_eq!(
+            Market::new(s, BucketScheme::up_down()).unit(0).to_string(),
+            "e458-463_b0"
+        );
+        assert!(Span::new(5, 4).is_err());
     }
 }
