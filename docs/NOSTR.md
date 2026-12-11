@@ -92,16 +92,17 @@ readable with an existing NIP.
 
 ### 4.2 Market (event) definition (`K_MARKET`, addressable 3xxxx)
 
-One addressable event per market, `d` = market id (for difficulty,
+One addressable event per market. A market is one `Event` from the core
+crate (PR 7's `trait Event`), so `d` = `Event::id()` (for difficulty,
 `e486-488`).
 
 ```json
 {
   "version": 1,
   "event_type": "btc-difficulty",
-  "title": "Bitcoin difficulty change, epochs 486..=488",
+  "id": "e486-488",
+  "terms": "<Event::terms(): the canonical single-line string the attestation signs>",
   "outcomes": ["< -5%", "-5%..-1%", "-1%..+1%", "+1%..+5%", ">= +5%"],
-  "resolution": { "type": "btc-difficulty", "span": [486, 488], "edges_lbp": [-500, -100, 100, 500] },
   "resolves_at": { "block_height": 983808 },
   "pools": [
     { "pool": "<collateral mint url or nprofile>|TiH|486",
@@ -110,11 +111,17 @@ One addressable event per market, `d` = market id (for difficulty,
 }
 ```
 
-- The generic part is `outcomes`, `resolves_at` and `pools`. The
-  `resolution` object is event-type specific: difficulty uses span and
-  edges; another event type brings its own rules. (The parallel
-  "general-purpose oracle" work is splitting the core from the difficulty
-  example; this schema should follow whatever core types that work lands.)
+- Every field maps to the core trait: `outcomes[i]` = `describe(i)`, its
+  length = `outcomes()`, and `terms` is exactly `terms()`. Clients recompute
+  nothing type-specific to check that an attestation matches the market:
+  they compare `terms` strings. Event-type logic (difficulty's span and
+  edges, a categorical event's declared answer) lives inside `terms` and
+  the evidence, not in the Nostr schema.
+- `resolves_at` is a display hint (block height or Unix time) for clients
+  and is not signed into `terms`. The core has no such field; it can stay
+  Nostr-only unless we want it in the trait.
+- `pools` maps each collateral pool to its keysets, one per outcome
+  (DESIGN.md sections 3 and 5).
 - Tags: `t` = event type, `k` = `K_KEYSET` with one `a` tag per keyset
   event, `expiration` not set (the definition stays after resolution so
   attestations can point at it).
@@ -142,8 +149,10 @@ One addressable event per keyset, `d` = keyset id, `content` = the NUT-01
 The resolution of a market. **Regular, not replaceable**: relays keep
 every one, so the oracle cannot quietly rewrite history.
 
-- `content` = today's `Attestation` JSON, unchanged: it still carries its
-  own BIP-340 signature over the `ork/attestation/v2` canonical message,
+- `content` = the core `Attestation<E>` JSON (event, evidence, outcome,
+  attested_at, oracle_pubkey, signature), unchanged: it still carries its
+  own BIP-340 signature over the `ork/attestation/v3` canonical message
+  (`event=<id>|terms=<terms>|outcomes=<n>|evidence=…|outcome=<i>|…`),
   so it verifies without Nostr (copy it into an email and it still checks).
   With the shared key (section 3), the inner and outer signatures are by
   the same key.
@@ -153,8 +162,14 @@ every one, so the oracle cannot quietly rewrite history.
 - **Equivocation is provable.** Two attestations by the same key for the
   same market with different outcomes are a public, signed fraud proof.
   Clients should query several relays and alert on a conflict.
-- Track record = `{"kinds":[K_ATTESTATION], "authors":[oracle]}`. Each
-  can be re-verified against block headers by anyone.
+- Track record = `{"kinds":[K_ATTESTATION], "authors":[oracle]}`. Anyone
+  can re-run `settle(evidence)` and check the outcome; for difficulty the
+  evidence is two block heights and their `nBits`, checkable against any
+  node.
+- Evidence itself can arrive over Nostr too (for example a categorical
+  event resolved by a signed report from a named source): the oracle feeds
+  it to the core's `resolve_with(id, evidence)`, so no HTTP data source is
+  needed either.
 
 ### 4.5 Optional: reserves (`K_RESERVES`, replaceable 1xxxx)
 
@@ -307,7 +322,7 @@ Unchanged from DESIGN.md section 5, but now without a server:
 2. `ork::nostr::events`: build and verify announcement, market, keyset and
    attestation events (pure functions, unit tested; no network).
 3. `ork::nostr::server`: subscribe to `K_REQ` addressed to the oracle,
-   decrypt, dispatch to `OracleMint`, cache by request hash, publish
+   decrypt, dispatch to `OracleMint<E>` (keyed by event id), cache by request hash, publish
    `K_RESP`. Plus a publisher that keeps 4.1 to 4.3 current and posts 4.4
    on resolution.
 4. `ork::nostr::client` (`NostrConnector`) and an integration test against
