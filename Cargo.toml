@@ -1,9 +1,9 @@
 [package]
 name = "ork"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Oracle-mint on CDK: a Cashu mint that issues fully backed claims on Bitcoin difficulty changes over epoch spans and publishes signed resolutions"
+description = "General-purpose oracle-mint on Cashu (CDK): issues fully backed outcome claims on any event and publishes signed resolutions, with Bitcoin difficulty as a worked example"
 license = "MIT OR Apache-2.0"
 authors = ["Ork contributors"]
 repository = "https://github.com/asherp/ork"

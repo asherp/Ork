@@ -4,13 +4,12 @@
 pub mod attestation;
 pub mod buckets;
 pub mod difficulty;
-pub mod market;
+pub mod event;
 pub mod oracle;
 
 pub use attestation::Attestation;
 pub use buckets::BucketScheme;
-pub use difficulty::{DifficultySource, StaticDifficulty};
-pub use market::{Market, Span};
+pub use event::{Categorical, Event, Feed};
 pub use oracle::{OracleConfig, OracleMint};
 
 /// Re-export of the CDK crates this crate is built on.
@@ -19,33 +18,42 @@ pub use {cdk_common, cdk_signatory};
 /// Errors from oracle-mint operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// No market for this span.
-    #[error("unknown market {0:?}")]
-    UnknownMarket(Span),
+    /// No market with this event id.
+    #[error("unknown market {0}")]
+    UnknownMarket(String),
     /// Market already resolved; split and merge are closed.
-    #[error("market {0:?} is already resolved")]
-    AlreadyResolved(Span),
+    #[error("market {0} is already resolved")]
+    AlreadyResolved(String),
     /// Market not resolved yet; redemption is closed.
-    #[error("market {0:?} is not resolved yet")]
-    NotResolved(Span),
-    /// Span ends before it starts.
+    #[error("market {0} is not resolved yet")]
+    NotResolved(String),
+    /// Invalid event definition.
+    #[error("bad event: {0}")]
+    BadEvent(String),
+    /// Evidence doesn't fit the event.
+    #[error("bad evidence: {0}")]
+    BadEvidence(String),
+    /// Outcome index out of range.
+    #[error("outcome {0} is out of range")]
+    BadOutcome(usize),
+    /// Difficulty span ends before it starts, or starts at epoch 0.
     #[error("bad span {0}..={1}")]
     BadSpan(u32, u32),
     /// Invalid bucket edges.
     #[error("bad bucket edges: {0}")]
     BadEdges(String),
-    /// Invalid compact target.
+    /// Invalid compact target (difficulty example).
     #[error("bad nBits {0:#010x}")]
     BadBits(u32),
-    /// Split or merge didn't supply exactly one entry per bucket.
-    #[error("expected a complete set of {expected} buckets, got {got}")]
+    /// Split or merge didn't supply exactly one entry per outcome.
+    #[error("expected a complete set of {expected} outcomes, got {got}")]
     WrongSetSize {
-        /// Buckets in the market.
+        /// Outcomes in the market.
         expected: usize,
         /// Entries supplied.
         got: usize,
     },
-    /// Difficulty data for a height is missing.
+    /// Difficulty data for a height is missing (difficulty example).
     #[error("block {0} is not available")]
     BlockNotAvailable(u32),
     /// Inputs or outputs were empty.
