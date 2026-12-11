@@ -7,8 +7,8 @@ use cdk_common::bitcoin::secp256k1::Keypair;
 use cdk_common::dhke::construct_proofs;
 use cdk_common::nuts::{BlindSignature, CurrencyUnit, PreMintSecrets, Proofs};
 use cdk_common::{Amount, SECP256K1};
-use oracular::cdk_common;
-use oracular::{BucketScheme, Error, OracleConfig, OracleMint, Span, StaticDifficulty};
+use ork::cdk_common;
+use ork::{BucketScheme, Error, OracleConfig, OracleMint, Span, StaticDifficulty};
 
 // Edges at about -5%, -1%, +1%, +5%: five buckets.
 const EDGES: [i32; 4] = [-500, -100, 100, 500];
@@ -213,7 +213,7 @@ async fn multi_epoch_span_settles_on_total_change() {
     att.verify().unwrap();
 
     let json = serde_json::to_string(&att).unwrap();
-    let back: oracular::Attestation = serde_json::from_str(&json).unwrap();
+    let back: ork::Attestation = serde_json::from_str(&json).unwrap();
     assert_eq!(back, att);
     back.verify().unwrap();
 }

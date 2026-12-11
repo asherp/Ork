@@ -1,13 +1,13 @@
 [package]
-name = "oracular"
+name = "ork"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Oracle-mint on CDK: a Cashu mint that issues fully backed claims on Bitcoin difficulty changes over epoch spans and publishes signed resolutions"
 license = "MIT OR Apache-2.0"
-authors = ["Oracular contributors"]
-repository = "https://github.com/asherp/oracular"
-homepage = "https://github.com/asherp/oracular"
+authors = ["Ork contributors"]
+repository = "https://github.com/asherp/ork"
+homepage = "https://github.com/asherp/ork"
 readme = "README.md"
 keywords = ["cashu", "ecash", "bitcoin", "oracle", "prediction-market"]
 categories = ["cryptography::cryptocurrencies"]

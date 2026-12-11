@@ -1,4 +1,4 @@
-# oracular
+# ork
 
 An **oracle-mint** is a [Cashu](https://cashu.space) mint that defines events, issues YES and NO claims against deposited collateral, resolves outcomes, and redeems winning claims for a fee.
 
@@ -27,9 +27,9 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 - **Ordinary mints** only handle ecash.
 - **Traders** create conditional claims with each other.
 
-## This crate: `oracular`
+## This crate: `ork`
 
-`oracular` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It is an early scaffold, not ready for real funds.
+`ork` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It is an early scaffold, not ready for real funds.
 
 Markets are on Bitcoin **difficulty change** over a span of epochs.
 
@@ -60,7 +60,7 @@ cargo test
 ### Publish to crates.io
 
 ```sh
-git clone https://github.com/asherp/oracular && cd oracular
+git clone https://github.com/asherp/ork && cd ork
 cargo login            # paste a token from https://crates.io/settings/tokens
 cargo publish --dry-run
 cargo publish

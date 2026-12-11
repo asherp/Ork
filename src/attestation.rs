@@ -15,7 +15,7 @@ use crate::market::{Market, Span};
 use crate::Error;
 
 /// Domain tag mixed into every signed message.
-pub const ATTESTATION_TAG: &str = "oracular/attestation/v2";
+pub const ATTESTATION_TAG: &str = "ork/attestation/v2";
 
 /// A signed statement of how a market resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
