@@ -51,20 +51,86 @@ unmerged proposal, and the mint request/response layer has no standard.
 This note fills the last two with ork-specific kinds, shaped so they could
 be proposed upstream later.
 
-## 3. Identity
+## 3. Identity and keys
 
-One Nostr key, the **oracle key**, signs everything public: profile,
-announcement, market definitions, keysets, attestations.
+Three keys, each with one job, so any of them can rotate without the
+others (decided by Asher, 2026-12-11):
 
-- Today the attestation key (`OracleMint::oracle_pubkey`, BIP-340 x-only)
-  is already a valid Nostr key. **Proposal: make them the same key.** The
-  oracle's npub then *is* its track record: every attestation event it ever
-  signed is findable by author.
-- The Cashu keyset seed stays separate (as in hashu, where the receipt key
-  and the mint keys are different scalars). Losing or rotating one must not
-  affect the other.
+| Key | Signs | Lifetime |
+|---|---|---|
+| **Identity key** (the oracle's npub) | every Nostr event: profile, announcement, markets, keysets, attestation events, responses | long-lived; rotates only on compromise |
+| **Attestation key** (`OracleMint::oracle_pubkey`) | the inner BIP-340 signature on each `Attestation` | rotates on a schedule or on compromise |
+| **Keyset seed** | Cashu blind signatures | per DESIGN.md; never on Nostr |
+
+The npub is what users follow and what the track record hangs on.
+Attestation keys come and go under it.
+
+### 3.1 Binding attestation keys (`K_KEYBIND`, regular 1xxx)
+
+The identity key publishes one **regular** (never replaced) event per
+attestation key:
+
+```json
+{
+  "attestation_pubkey": "<x-only hex>",
+  "valid_from": 1765497600,
+  "pop": "<signature by the attestation key over 'ork/keybind/v1|identity=<npub hex>|attestation=<hex>|valid_from=<unix>'>"
+}
+```
+
+- `pop` (proof of possession) stops an identity from claiming someone
+  else's attestation key, and stops a stolen attestation key from being
+  claimed by a second identity without the first noticing.
+- Every market event names the attestation key that will resolve it
+  (`attestor` field and `p`-style tag). Rotation never touches an open
+  market: a market keeps its named key until it resolves, and new markets
+  name the new key. Clients accept an attestation only if its inner key is
+  the market's `attestor` and that key is bound to the oracle's identity.
+- Track record = all attestation events authored by the identity, each
+  with an inner signature from a bound key. It stays continuous across
+  attestation-key rotations because the author never changes.
+
+### 3.2 Retiring and revoking an attestation key (`K_KEYREVOKE`, regular)
+
+Signed by the identity key: `{attestation_pubkey, reason: "retired" |
+"compromised", effective_at}`.
+
+- **Retired**: no new markets name it; it still resolves the open markets
+  that already do.
+- **Compromised**: attestations under that key published after
+  `effective_at` are invalid. Open markets naming it need a decision (open
+  question 7): re-name them to a new key by a published, identity-signed
+  amendment, or refund them by complete-set merge.
+- Self-declared times (`attested_at`, Nostr `created_at`) can be
+  backdated by a thief. To pin when an attestation really existed, the
+  oracle can timestamp each one with OpenTimestamps (NIP-03, kind 1040).
+  A client then trusts an attestation from a compromised key only if it
+  was timestamped before `effective_at`.
+
+### 3.3 Rotating the identity key (`K_IDROTATE`, regular)
+
+Nostr has no merged key-migration NIP, so ork defines its own, using the
+two keys to vouch for each other:
+
+- **Planned**: the old identity signs `{successor: <new npub>}` and the new
+  identity signs `{predecessor: <old npub>}`. Clients follow the chain and
+  merge the two track records.
+- **Identity key stolen**: the current attestation key co-signs the
+  successor (`{successor, signed_by_attestation_key}`), so an oracle can
+  recover as long as one of the two keys is safe. A thief holding only the
+  identity key can't produce that co-signature.
+- **Attestation key stolen**: handled by 3.2 with the identity key.
+- If both claim conflicting successors, clients show the conflict and
+  trust neither until the operator resolves it out of band. Losing both
+  keys at once is unrecoverable by design.
+
+NIP-26 delegation is not used: it is marked unrecommended and relays
+don't enforce it.
+
+### 3.4 Other identity events
+
 - Kind 0 profile (with NIP-24 `bot: true`) so ordinary clients show the
-  oracle by name.
+  oracle by name, and an `ork` field listing the current attestation key.
 - Kind 10002 (NIP-65) lists the relays the oracle reads and writes. Clients
   send requests to those relays.
 
@@ -79,7 +145,7 @@ agree on them; see section 9.
 Reuse NIP-87 so existing mint finders list the oracle:
 
 - `d` = the oracle's NUT-06 pubkey.
-- `u` = `nostr:<nprofile>` (oracle key + relays) instead of an `https://`
+- `u` = `nostr:<nprofile>` (identity key + relays) instead of an `https://`
   URL. This is the one non-standard bit: NIP-87 expects a URL. Clients that
   don't understand it simply can't connect, which is correct.
 - `nuts` = supported NUTs, `n` = network, `t` = `ork`.
@@ -101,6 +167,7 @@ crate (PR 7's `trait Event`), so `d` = `Event::id()` (for difficulty,
   "version": 1,
   "event_type": "btc-difficulty",
   "id": "e486-488",
+  "attestor": "<x-only hex of the attestation key that will resolve it>",
   "terms": "<Event::terms(): the canonical single-line string the attestation signs>",
   "outcomes": ["< -5%", "-5%..-1%", "-1%..+1%", "+1%..+5%", ">= +5%"],
   "resolves_at": { "block_height": 983808 },
@@ -154,15 +221,15 @@ every one, so the oracle cannot quietly rewrite history.
   own BIP-340 signature over the `ork/attestation/v3` canonical message
   (`event=<id>|terms=<terms>|outcomes=<n>|evidence=…|outcome=<i>|…`),
   so it verifies without Nostr (copy it into an email and it still checks).
-  With the shared key (section 3), the inner and outer signatures are by
-  the same key.
+  The Nostr event is signed by the identity key; the inner signature is
+  by the market's `attestor` key (section 3.1).
 - Tags: `a` = the market's address, `e` = the exact market event id the
   attestation is for, `t` = event type, `outcome` = winning index,
   `block` (for difficulty) = the resolving height.
-- **Equivocation is provable.** Two attestations by the same key for the
+- **Equivocation is provable.** Two attestations by the same oracle for the
   same market with different outcomes are a public, signed fraud proof.
   Clients should query several relays and alert on a conflict.
-- Track record = `{"kinds":[K_ATTESTATION], "authors":[oracle]}`. Anyone
+- Track record = `{"kinds":[K_ATTESTATION], "authors":[identity]}`. Anyone
   can re-run `settle(evidence)` and check the outcome; for difficulty the
   evidence is two block heights and their `nBits`, checkable against any
   node.
@@ -336,9 +403,8 @@ landing first, so they use the generic market types.
 
 ## 9. Open questions
 
-1. **One key for Nostr and attestations?** Proposed yes (section 3). The
-   alternative is a separate Nostr key that publishes attestations signed
-   by the attestation key, which is more flexible but splits the identity.
+1. ~~**One key for Nostr and attestations?**~~ Decided (Asher,
+   2026-12-11): separate keys so either can rotate (section 3).
 2. **Kind numbers.** Pick unused numbers now and propose a NIP later, or
    align with NIP-88 (88/89) even though it's unmerged and DLC-shaped?
    Proposal: our own numbers, chosen to avoid NIP-88's.
@@ -350,3 +416,8 @@ landing first, so they use the generic market types.
    others. Or skip NIP-87 until it allows non-URL transports?
 6. **Upstream.** Worth proposing the request/response transport as a NUT
    ("mint API over Nostr") once it works here? It isn't ork-specific.
+7. **Compromised attestation key with open markets.** Re-name them to a
+   new key by an identity-signed amendment (fast, but the identity alone
+   can then change who resolves), or refund them by merge (slow, but no
+   key can be swapped after users bought in)? Proposed: amendment, with a
+   waiting period before it takes effect so holders can merge out first.
