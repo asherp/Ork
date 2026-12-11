@@ -1,8 +1,8 @@
-# oracular design: difficulty span markets backed by cashu collateral
+# ork design: difficulty span markets backed by cashu collateral
 
 Status: draft for review. This note records design decisions from the
 2026-12-11 discussion. Nothing here is implemented beyond what
-[PR 1](https://github.com/asherp/oracular/pull/1) already does; where the
+[PR 1](https://github.com/asherp/ork/pull/1) already does; where the
 two differ, the difference is called out.
 
 ## 1. Outcome
