@@ -178,6 +178,12 @@ impl<E: Event> OracleMint<E> {
         self.keysets.get(id).map(|ks| &ks.keys)
     }
 
+    /// Full NUT-02 keyset (id, unit, keys, fee, expiry) for publishing,
+    /// e.g. as a Nostr keyset event.
+    pub fn keyset(&self, id: &Id) -> Option<cdk_common::nuts::KeySet> {
+        self.keysets.get(id).map(Into::into)
+    }
+
     /// Issue `sat` ecash for already-received collateral.
     ///
     /// Stand-in for a Lightning deposit flow: only call this after payment

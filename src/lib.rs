@@ -5,6 +5,8 @@ pub mod attestation;
 pub mod buckets;
 pub mod difficulty;
 pub mod event;
+#[cfg(feature = "nostr")]
+pub mod nostr;
 pub mod oracle;
 
 pub use attestation::Attestation;

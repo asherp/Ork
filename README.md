@@ -73,6 +73,14 @@ You only need Rust 1.85 or newer. No `protoc` is required: the crate uses CDK's 
 cargo test
 ```
 
+### Nostr (`nostr` feature)
+
+An oracle can run with no server at all: everything it publishes and every operation travels over Nostr relays. The design is in [docs/NOSTR.md](docs/NOSTR.md). So far the `nostr` feature builds and verifies the oracle's public events, all on existing Nostr kinds: its profile naming the current attestation key, a NIP-87 announcement with a `nostr:` address, market and keyset definitions (NIP-78), and attestations as notes in the oracle's public feed. Publishing to relays and the encrypted request/response for mint operations come next.
+
+```sh
+cargo test --features nostr
+```
+
 ### Publish to crates.io
 
 ```sh
