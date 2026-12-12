@@ -42,9 +42,8 @@ Checked on the web and in hashu on 2026-12-11:
 | NIP-47 (Nostr Wallet Connect) | merged | request/response pattern: kinds 23194/23195, NIP-44 content `{method, params}` → `{result_type, error, result}`, `p`/`e`/`encryption`/`expiration` tags, an info event (13194) listing capabilities |
 | NIP-87 (ecash mint discovery) | merged | kind 38172 mint announcement (`d` = mint pubkey, `u` = how to connect, `nuts`, `n` = network) and 38000 recommendations. hashu already publishes both (`hashu-mint/src/discovery.rs`) |
 | NIP-60 / NIP-61 (Nostr wallets, nutzaps) | merged | wallets keep proofs and mint lists on relays; ork's bucket tokens are ordinary proofs, so such wallets can store them |
-| NUT-18 payment requests, `nostr` transport (NUT-26 `creqB` encoding) | merged | **the standard way to move Cashu tokens over Nostr**: a request (`creqB…`) names amount, unit, accepted mints, an optional NUT-10 lock and a `nostr` transport (`nprofile` + `["n","17"]`); the payer sends `{id, memo, mint, unit, proofs}` as a NIP-17 DM. No reply is defined. hashu issue #204 plans to accept it. Ork uses it for every token movement (section 5.1) |
-| NUT-11 P2PK / NUT-10 locks | merged | lock tokens the oracle sends to the recipient's key, so a leaked DM can't be spent |
-| NIP-61 nutzaps (kind 9321, 10019) | merged | optional public payout path: P2PK-locked tokens to the key in the recipient's kind 10019 |
+| NUT-18 payment requests, `nostr` transport (NUT-26 `creqB` encoding) | merged | **the standard way to move Cashu tokens over Nostr**: a request (`creqB…`) names amount, unit, accepted mints, an optional NUT-10 lock and a `nostr` transport (`nprofile` + `["n","17"]`); the payer sends `{id, memo, mint, unit, proofs}` as a NIP-17 DM. No reply is defined. hashu issue #204 plans to accept it. Ork uses it for person-to-person transfer of outcome tokens (section 5.2), not for oracle operations |
+| NUT-12 DLEQ proofs, NUT-19 cached responses | merged | users verify relayed collateral signatures; safe retries (5.3, 5.6) |
 | NIP-88 (DLC oracle announcement 88 / attestation 89) | **open PR, not merged** (nips #1658, #1681) | shows prior art for oracle events on Nostr; its content is DLC TLV with pre-committed nonces, which ork's attestation is not |
 | A NUT for "mint API over Nostr" | **none found** | there is no standard Nostr transport for the mint API; individual projects sketch their own (for example a `nostr://` mint transport spec in MakePrisms/maxplayerai PR 1084, which I could not read: the fetch service was rate-limited) |
 
@@ -53,7 +52,8 @@ discovery. Oracle events have only an unmerged proposal, and **blind
 signing** (sending blinded messages and getting signatures back, which
 swap, and a private split, need) has no Nostr standard: NUT-18 carries
 proofs only. Ork uses the standards as is, and adds its own kinds only for
-oracle events and the optional blind-signing call.
+oracle events and the blind-signing calls, which every oracle operation
+needs (5.1).
 
 ## 3. Identity and keys
 
@@ -177,8 +177,7 @@ crate (PR 7's `trait Event`), so `d` = `Event::id()` (for difficulty,
   "resolves_at": { "block_height": 983808 },
   "pools": [
     { "pool": "<collateral mint url or nprofile>|TiH|486",
-      "keysets": ["00ab…", "00cd…", "…one per outcome…"],
-      "requests": { "split": "creqB…", "merge": "creqB…", "redeem": "creqB…" } }
+      "keysets": ["00ab…", "00cd…", "…one per outcome…"] }
   ]
 }
 ```
@@ -259,56 +258,45 @@ so it's an add-on, not a replacement for 4.4.
 
 ## 5. Mint operations over Nostr
 
-Two layers:
+### 5.1 Rule: deposits are never linkable to payouts
 
-- **5.1 Token movement: standard NUT-18 over NIP-17.** Split, merge and
-  redeem all work as "pay a payment request, get tokens back by DM". Any
-  wallet that pays NUT-18 requests over Nostr can use the oracle, with no
-  ork-specific code. This is the default.
-- **5.2 onward, blind signing: ork's own request/response.** Only needed
-  for privacy (fresh blinded outputs the oracle can't link) and for
-  same-keyset swaps. Optional; market-aware wallets use it.
+Decided by Asher, 2026-12-12. **Every token the oracle issues or pays out
+is blind-signed over outputs the user made.** The oracle never generates a
+user's secrets, never sees them before they are spent, and never sends a
+user a finished token it made itself. Concretely:
 
-### 5.1 Split, merge and redeem with NUT-18
+- **Outcome tokens** (split, swap) are blind signatures on the user's
+  blinded messages, as in any Cashu mint.
+- **Collateral payouts** (merge, redeem) are blind signatures *from the
+  collateral mint* on the user's blinded messages, relayed by the oracle
+  (5.3). The oracle only sees blinded messages and blind signatures, so
+  it can't recognise the collateral when it is later spent.
+- **No oracle-made payouts.** No P2PK-locked tokens minted by the oracle
+  for the user, no nutzaps from the oracle: both would let it recognise
+  the tokens later.
+- **Transport doesn't link either.** Each request comes from a fresh Nostr
+  key (5.5), never the user's npub. A deposit and a payout from the same
+  person look like two unrelated keys.
 
-Each market event (4.2) carries reusable NUT-18 requests (`creqB`, NUT-26),
-all with `s` = false, transport `nostr` = the identity `nprofile` with
-`["n","17"]`:
+What remains is amount and timing correlation (deposit 1337, redeem 1337
+an hour later). Wallets should split deposits and redemptions into
+standard denominations and spread them over time; the oracle can't fix
+that alone.
 
-| Request | `i` (id) | `u`, `m` (unit, mints) | Payer sends | Oracle replies (NIP-17 DM) |
-|---|---|---|---|---|
-| split | `split:<event id>:<pool>` | the pool's collateral unit and mint | N collateral | N of every outcome token |
-| merge | `merge:<event id>:<pool>` | ork's fixed bucket unit, the oracle | a complete set, N of each outcome | N collateral |
-| redeem | `redeem:<event id>:<pool>` | ork's fixed bucket unit, the oracle | N winning tokens | N collateral minus the fee |
+### 5.2 Where NUT-18 still fits
 
-- **Payment** is a standard NUT-18 payload `{id, memo, mint, unit,
-  proofs}` in a NIP-17 DM to the identity key. Merge works as one payload
-  because DESIGN.md section 4 puts all outcome tokens in one fixed unit.
-- **Payout** is the reply DM: a NUT-18 payload per mint (outcome tokens
-  from the oracle, or collateral from the source mint), so the receiving
-  wallet parses it exactly like an incoming payment. NUT-18 defines no
-  reply, so this is the one convention on top: reply to the sender of the
-  gift-wrapped payment (hashu issue #204 proposes the same). A refusal
-  (wrong mint, resolved market, spent proofs) is a reply that says so and
-  returns the proofs or says nothing was spent.
-- **Locking.** Payout proofs are P2PK-locked (NUT-11) to the payer's key:
-  the pubkey in their kind 10019 if they publish one (NIP-61), else the
-  NIP-17 sender key. A leaked or mis-delivered DM can't be spent.
-- **Privacy cost.** The oracle makes the outcome tokens' secrets itself
-  here, so it can link a split to a later merge or redeem. Wallets that
-  care swap the tokens once over 5.2 (same keyset, fresh blinded outputs)
-  to unlink them. That's the one thing NUT-18 can't do.
-- **Generic wallets** can pay the split request and will store the
-  outcome tokens, but won't know what they are (inactive keysets, DESIGN.md
-  section 4). They can send them back to merge or redeem by paying those
-  requests.
-- **Optional public payout.** A recipient who prefers it can be paid by
-  NIP-61 nutzap instead of DM. Amounts and parties are then public.
-- **Dedup and restarts.** Gift wraps are back-dated and re-delivered, so
-  the oracle settles each wrap id once and persists pending payments
-  (hashu #204's design applies unchanged).
+NUT-18 (with the `nostr` transport, NIP-17 DMs) is the standard for
+**moving finished tokens between people**, and ork uses it as is for
+that: one user sends outcome tokens to another by paying their NUT-18
+request. The receiver then swaps them at the oracle (5.3, `v1/swap`) so
+the sender can't spend them again.
 
-### 5.2 Blind signing: NIP-47-style encrypted request/response
+NUT-18 can't carry the oracle's own operations, because it carries
+proofs only and every oracle operation needs the user's blinded outputs
+in the same atomic request. An earlier draft paid the oracle by NUT-18 and
+had the oracle send back tokens it made; that is ruled out by 5.1.
+
+### 5.3 Oracle operations: NIP-47-style encrypted request/response
 
 Every operation is one request and one response, both **ephemeral**
 events (kinds 2xxxx, not stored by relays), content encrypted with
@@ -339,37 +327,50 @@ handlers is mechanical:
 | `v1/swap` | NUT-03 | same-keyset only (DESIGN.md section 4) |
 | `v1/checkstate` | NUT-07 | |
 | `v1/restore` | NUT-09 | |
-| `ork/v1/split` | collateral token + outputs per outcome | DESIGN.md section 3 |
-| `ork/v1/merge` | one input set per outcome + collateral outputs or a payout request | |
-| `ork/v1/redeem` | winning proofs + payout | |
+| `ork/v1/split` | collateral proofs + blinded outputs per outcome keyset | the oracle swaps the collateral at its source mint, then signs the outputs |
+| `ork/v1/payout_quote` | pool, amount | the collateral mint's current keyset and input fee, so the user can make outputs that balance |
+| `ork/v1/merge` | one input set per outcome + blinded outputs for the **collateral mint's** keyset | relayed payout (below) |
+| `ork/v1/redeem` | winning proofs + blinded outputs for the collateral mint's keyset | relayed payout, minus the fee |
+
+**Relayed payouts.** For merge and redeem the oracle spends its pool
+proofs at the collateral mint in a NUT-03 swap whose *outputs are the
+user's blinded messages*, and returns the collateral mint's blind
+signatures (with NUT-12 DLEQ proofs, so the user can check them against
+the collateral mint's keys without trusting the oracle). The user
+unblinds them into collateral tokens whose secrets the oracle never saw.
+Order of operations, for crash safety: burn the user's outcome tokens and
+journal the payout first; then swap at the collateral mint; the swap is
+retried with the same outputs until it succeeds (the collateral mint's
+NUT-19 cache, or NUT-09 restore, recovers signatures after a crash).
 
 No mint/melt quotes (NUT-04/05): the oracle takes no Lightning
 (DESIGN.md section 5).
 
-### 5.3 Why ephemeral events and not DMs or a DVM, for this part
+### 5.4 Why ephemeral events and not DMs or a DVM
 
 - **Ephemeral beats gift-wrapped DMs (NIP-17) for RPC.** Gift wraps are
   stored by relays and back-dated up to two days, so they need dedup and
   carry bearer data in long-lived storage. Ephemeral events vanish once
-  delivered, which suits a blind-signature exchange. DMs are right for
-  5.1, where what travels is tokens and the standard already says DM.
+  delivered, which suits a blind-signature exchange. DMs stay right for
+  person-to-person token transfer (5.2).
 - **NIP-47's shape is already familiar** to wallet developers and has a
   stable error envelope. We reuse the shape with our own kinds, since NWC
   kinds mean "Lightning wallet" to existing apps.
 - **NIP-90 (DVMs)** is built around paid jobs and public results; a poor
   fit for private, synchronous mint calls.
 
-### 5.4 Privacy
+### 5.5 Privacy
 
-- Clients use a **fresh key per request** (or per session). Relays then
-  see "someone asked the oracle something", not who. This matches Cashu's
-  model of anonymous HTTP clients.
+- Clients **must** use a fresh key per request, never their npub (5.1).
+  Relays and the oracle then see "someone asked the oracle something",
+  not who. This matches Cashu's model of anonymous HTTP clients.
 - Content is NIP-44 encrypted to the oracle's key; only kind, size, `p` and
   timing leak. Clients can pad requests (NIP-44 already pads to buckets).
 - The response is encrypted to the request's key, so only the requester
-  can read blind signatures or payout tokens.
+  can read the blind signatures. They are useless to anyone without the
+  blinding factors anyway.
 
-### 5.5 Reliability and replay
+### 5.6 Reliability and replay
 
 Ephemeral events are fire-and-forget: if the oracle is offline the request
 is lost, and a relay could deliver a request twice. Both are handled by
@@ -384,7 +385,7 @@ making operations **idempotent**, which Cashu already is:
   re-blind on retry, or the cache misses.
 - Requests carry `expiration` (NIP-40); the oracle ignores expired ones.
 
-### 5.6 Abuse limits
+### 5.7 Abuse limits
 
 Anyone can publish to the oracle's key, and per-pubkey limits are useless
 against fresh keys. So:
@@ -405,17 +406,18 @@ Unchanged from DESIGN.md section 5, but now without a server:
   HTTPS (or Tor). That is outbound only.
 - The accepted list is public (38000 recommendations, 4.1) and each market
   names its pool (4.2), so users see the counterparty risk before buying.
-- Payouts (merge, redeem) come back as a NUT-18 payload of P2PK-locked
-  proofs from the collateral mint (5.1). A NIP-60 wallet stores them
-  directly.
+- Payouts (merge, redeem) are the collateral mint's blind signatures on
+  the user's own outputs, relayed by the oracle (5.3). The user ends up with
+  ordinary collateral-mint tokens the oracle can't recognise; a NIP-60
+  wallet stores them directly.
 - If a collateral mint itself offers a Nostr transport some day, the oracle
   can use it; nothing in ork depends on that.
 
 ## 7. Wallet side
 
-- For split, merge and redeem, any wallet that pays NUT-18 requests over
-  Nostr works as is (5.1). CDK wallets built with the `nostr` feature
-  already do.
+- Split, merge and redeem need a market-aware wallet, since the user must
+  make blinded outputs for the outcome keysets or the collateral mint.
+  Generic NUT-18 wallets can still receive and send outcome tokens (5.2).
 - CDK's wallet talks to mints through its `MintConnector` trait (HTTP by
   default). An ork `NostrConnector` implementing that trait for the NUT
   methods gives any CDK wallet swap/checkstate/restore against the oracle
@@ -431,9 +433,9 @@ Unchanged from DESIGN.md section 5, but now without a server:
    versions hashu uses; no protoc). Core types stay transport-free.
 2. `ork::nostr::events`: build and verify announcement, market, keyset and
    attestation events (pure functions, unit tested; no network).
-3. `ork::nostr::inbox`: the NUT-18 flow (5.1): NIP-17 subscription,
-   payload parsing, settle once per wrap, persisted pending payments,
-   P2PK-locked reply DMs. Generic wallets work after this step.
+3. Relayed payouts in the core: swap at the collateral mint with the
+   user's outputs, journaled (5.3). Needs a CDK wallet client for the
+   collateral mint (outbound HTTPS).
 4. `ork::nostr::server`: subscribe to `K_REQ` addressed to the oracle,
    decrypt, dispatch to `OracleMint<E>` (keyed by event id), cache by request hash, publish
    `K_RESP`. Plus a publisher that keeps 4.1 to 4.3 current and posts 4.4
@@ -454,11 +456,11 @@ landing first, so they use the generic market types.
 2. **Kind numbers.** Pick unused numbers now and propose a NIP later, or
    align with NIP-88 (88/89) even though it's unmerged and DLC-shaped?
    Proposal: our own numbers, chosen to avoid NIP-88's.
-3. ~~**Ephemeral RPC vs NIP-17 DMs**~~ Settled by reusing NUT-18 (Asher,
-   2026-12-11: tokens already have a standard): token movement is NUT-18
-   over NIP-17 (5.1); ephemeral RPC only for optional blind signing (5.2).
-   Open: is the privacy cost of oracle-made secrets in 5.1 acceptable as
-   the default, or should market-aware wallets always split over 5.2?
+3. ~~**Ephemeral RPC vs NIP-17 DMs; oracle-made payouts?**~~ Decided
+   (Asher, 2026-12-11/12): reuse NUT-18 for person-to-person token
+   transfer, and deposits must never be linkable to payouts, so every
+   oracle operation is blind-signed over user outputs, via the encrypted
+   request/response (5.1, 5.3).
 4. **Keep an optional HTTP transport?** The dispatcher makes it cheap.
    Proposed: Nostr only for now; HTTP later if a wallet needs it.
 5. **NIP-87 `u` as `nostr:nprofile`.** Fine for ork clients, ignored by
@@ -470,6 +472,6 @@ landing first, so they use the generic market types.
    can then change who resolves), or refund them by merge (slow, but no
    key can be swapped after users bought in)? Proposed: amendment, with a
    waiting period before it takes effect so holders can merge out first.
-8. **Upstream the reply convention.** NUT-18 defines no reply to a
-   payment. Ork (and hashu #204) need one to return tokens. Worth
-   proposing as a small NUT-18 extension.
+8. **Collateral mint fees on relayed payouts.** Who pays the collateral
+   mint's input fee on the payout swap: deducted from the user's payout
+   (simplest, shown in `payout_quote`) or absorbed by the oracle's fee?
