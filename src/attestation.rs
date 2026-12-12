@@ -1,8 +1,12 @@
 //! Signed, timestamped resolution records.
 //!
 //! Every resolution is published as an [`Attestation`] signed with the
-//! oracle's Schnorr key, so anyone can audit the oracle's track record and
-//! recompute the winning bucket from public block headers.
+//! oracle's Schnorr key. It carries the event's terms, the evidence and the
+//! winning outcome, so anyone can audit the oracle's track record and, for
+//! events that settle from public data, recompute the outcome themselves.
+//!
+//! Attestations are plain data (serde-serializable) with no assumption about
+//! how they are published.
 
 use cdk_common::bitcoin::secp256k1::schnorr::Signature;
 use cdk_common::bitcoin::secp256k1::{Keypair, Message, XOnlyPublicKey};
@@ -10,33 +14,22 @@ use cdk_common::SECP256K1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::buckets::{log_change_ppm, BucketScheme};
-use crate::market::{Market, Span};
+use crate::event::Event;
 use crate::Error;
 
 /// Domain tag mixed into every signed message.
-pub const ATTESTATION_TAG: &str = "ork/attestation/v2";
+pub const ATTESTATION_TAG: &str = "ork/attestation/v3";
 
-/// A signed statement of how a market resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attestation {
-    /// Epochs covered.
-    pub span: Span,
-    /// Bucket edges in log basis points.
-    pub buckets: BucketScheme,
-    /// Height whose difficulty is the baseline.
-    pub start_height: u32,
-    /// `nBits` at `start_height` (exactly determines D(start)).
-    pub start_bits: u32,
-    /// Height whose difficulty settles the market.
-    pub end_height: u32,
-    /// `nBits` at `end_height` (exactly determines D(end)).
-    pub end_bits: u32,
-    /// `ln(D(end)/D(start))` in parts per million. Informational; the bucket
-    /// is decided by exact integer comparison.
-    pub log_change_ppm: i64,
-    /// Winning bucket index.
-    pub bucket: usize,
+/// A signed statement of how an event resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct Attestation<E: Event> {
+    /// The event, including its outcome rule.
+    pub event: E,
+    /// Data the outcome was decided from.
+    pub evidence: E::Evidence,
+    /// Winning outcome index.
+    pub outcome: usize,
     /// Unix time (seconds) when the oracle signed.
     pub attested_at: u64,
     /// Oracle public key (x-only).
@@ -45,25 +38,20 @@ pub struct Attestation {
     pub signature: Signature,
 }
 
-impl Attestation {
-    /// Settle `market` from the two `nBits` values and sign the result.
+impl<E: Event> Attestation<E> {
+    /// Settle `event` from `evidence` and sign the result.
     pub fn sign(
         keypair: &Keypair,
-        market: &Market,
-        start_bits: u32,
-        end_bits: u32,
+        event: &E,
+        evidence: E::Evidence,
         attested_at: u64,
     ) -> Result<Self, Error> {
         let (oracle_pubkey, _) = keypair.x_only_public_key();
+        let outcome = event.settle(&evidence)?;
         let mut att = Self {
-            span: market.span,
-            buckets: market.buckets.clone(),
-            start_height: market.span.start_height(),
-            start_bits,
-            end_height: market.span.end_height(),
-            end_bits,
-            log_change_ppm: log_change_ppm(start_bits, end_bits)?,
-            bucket: market.buckets.bucket(start_bits, end_bits)?,
+            event: event.clone(),
+            evidence,
+            outcome,
             attested_at,
             oracle_pubkey,
             // Placeholder, replaced below once the digest is known.
@@ -74,25 +62,17 @@ impl Attestation {
         Ok(att)
     }
 
-    /// Canonical text that gets hashed and signed.
+    /// Canonical text that gets hashed and signed:
+    ///
+    /// `ork/attestation/v3|event=<id>|terms=<terms>|outcomes=<n>|evidence=<evidence>|outcome=<i>|attested_at=<unix>|oracle=<xonly hex>`
     pub fn canonical_message(&self) -> String {
-        let edges: Vec<String> = self
-            .buckets
-            .edges()
-            .iter()
-            .map(|e| e.bps().to_string())
-            .collect();
         format!(
-            "{ATTESTATION_TAG}|span={}..={}|edges_bps={}|start_height={}|start_bits={:08x}|end_height={}|end_bits={:08x}|log_change_ppm={}|bucket={}|attested_at={}|oracle={}",
-            self.span.start_epoch,
-            self.span.end_epoch,
-            edges.join(","),
-            self.start_height,
-            self.start_bits,
-            self.end_height,
-            self.end_bits,
-            self.log_change_ppm,
-            self.bucket,
+            "{ATTESTATION_TAG}|event={}|terms={}|outcomes={}|evidence={}|outcome={}|attested_at={}|oracle={}",
+            self.event.id(),
+            self.event.terms(),
+            self.event.outcomes(),
+            E::canonical_evidence(&self.evidence),
+            self.outcome,
             self.attested_at,
             self.oracle_pubkey,
         )
@@ -103,13 +83,14 @@ impl Attestation {
         Sha256::digest(self.canonical_message().as_bytes()).into()
     }
 
-    /// Check the signature, and that the bucket follows from the signed data.
+    /// Check the signature, and that the outcome follows from the evidence
+    /// under the event's rule.
     pub fn verify(&self) -> Result<(), Error> {
         let msg = Message::from_digest(self.digest());
         SECP256K1
             .verify_schnorr(&self.signature, &msg, &self.oracle_pubkey)
             .map_err(|_| Error::BadAttestation)?;
-        if self.buckets.bucket(self.start_bits, self.end_bits)? != self.bucket {
+        if self.event.settle(&self.evidence)? != self.outcome {
             return Err(Error::BadAttestation);
         }
         Ok(())
