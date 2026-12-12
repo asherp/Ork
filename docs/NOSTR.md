@@ -328,7 +328,7 @@ handlers is mechanical:
 | `v1/checkstate` | NUT-07 | |
 | `v1/restore` | NUT-09 | |
 | `ork/v1/split` | collateral proofs + blinded outputs per outcome keyset | the oracle swaps the collateral at its source mint, then signs the outputs |
-| `ork/v1/payout_quote` | pool, amount | the collateral mint's current keyset and input fee, so the user can make outputs that balance |
+| `ork/v1/payout_quote` | pool, amount | the collateral mint's current keyset and input fee. The fee comes out of the user's payout: outputs total N (minus the oracle's fee on redeem) minus the collateral mint's fee |
 | `ork/v1/merge` | one input set per outcome + blinded outputs for the **collateral mint's** keyset | relayed payout (below) |
 | `ork/v1/redeem` | winning proofs + blinded outputs for the collateral mint's keyset | relayed payout, minus the fee |
 
@@ -472,6 +472,6 @@ landing first, so they use the generic market types.
    can then change who resolves), or refund them by merge (slow, but no
    key can be swapped after users bought in)? Proposed: amendment, with a
    waiting period before it takes effect so holders can merge out first.
-8. **Collateral mint fees on relayed payouts.** Who pays the collateral
-   mint's input fee on the payout swap: deducted from the user's payout
-   (simplest, shown in `payout_quote`) or absorbed by the oracle's fee?
+8. ~~**Collateral mint fees on relayed payouts.**~~ Decided (Asher,
+   2026-12-12): the collateral mint's input fee on the payout swap comes
+   out of the user's payout, quoted by `payout_quote` (5.3).
