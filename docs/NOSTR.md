@@ -1,6 +1,7 @@
 # Running ork entirely over Nostr
 
-Status: draft for review. Nothing here is implemented. This note proposes
+Status: draft for review; Asher's decisions of 2026-12-11/12 are folded in
+(section 9). Nothing here is implemented. This note proposes
 how an ork oracle can run with **no HTTP server**: no domain, no TLS
 certificate, no open port. The oracle is a process holding a Nostr key that
 talks to relays, and everything a user needs (what markets exist, their
@@ -22,7 +23,8 @@ Goals:
 - Everything public is signed by one identity, so the track record is
   portable across relays and nobody needs to trust a website.
 - Mint operations reuse the Cashu NUT JSON bodies unchanged, so the same
-  handlers serve any transport (Nostr now, HTTP later if wanted).
+  handlers serve any transport (Nostr always; HTTP or Tor if the operator
+  opts in, 5.8).
 
 Non-goals:
 
@@ -51,9 +53,10 @@ So **moving tokens** is standard (NUT-18 over NIP-17), and so is
 discovery. Oracle events have only an unmerged proposal, and **blind
 signing** (sending blinded messages and getting signatures back, which
 swap, and a private split, need) has no Nostr standard: NUT-18 carries
-proofs only. Ork uses the standards as is, and adds its own kinds only for
-oracle events and the blind-signing calls, which every oracle operation
-needs (5.1).
+proofs only. Ork uses the standards as is and defines **no new kinds**: oracle
+events ride on NIP-78 app data and kind 1 notes, and the blind-signing
+calls every oracle operation needs (5.1) ride on NIP-47's request/response
+kinds, with ork's own method names (section 4).
 
 ## 3. Identity and keys
 
@@ -63,67 +66,49 @@ others (decided by Asher, 2026-12-11):
 | Key | Signs | Lifetime |
 |---|---|---|
 | **Identity key** (the oracle's npub) | every Nostr event: profile, announcement, markets, keysets, attestation events, responses | long-lived; rotates only on compromise |
-| **Attestation key** (`OracleMint::oracle_pubkey`) | the inner BIP-340 signature on each `Attestation` | rotates on a schedule or on compromise |
+| **Attestation key** (`OracleMint::oracle_pubkey`) | the inner BIP-340 signature on each `Attestation` | rotates on a schedule or on compromise, by posting the new key on the profile (3.1) |
 | **Keyset seed** | Cashu blind signatures | per DESIGN.md; never on Nostr |
 
 The npub is what users follow and what the track record hangs on.
 Attestation keys come and go under it.
 
-### 3.1 Binding attestation keys (`K_KEYBIND`, regular 1xxx)
+### 3.1 Publishing and rotating the attestation key
 
-The identity key publishes one **regular** (never replaced) event per
-attestation key:
+Decided by Asher, 2026-12-12: the current attestation key is posted on
+the oracle's Nostr profile, and the oracle rotates it by posting a new
+one.
 
-```json
-{
-  "attestation_pubkey": "<x-only hex>",
-  "valid_from": 1765497600,
-  "pop": "<signature by the attestation key over 'ork/keybind/v1|identity=<npub hex>|attestation=<hex>|valid_from=<unix>'>"
-}
-```
+- The kind 0 profile carries `"ork": {"attestation_pubkey": "<x-only
+  hex>", "since": <unix>}`.
+- Every attestation event (4.4) is a Nostr event **signed by the identity
+  key** whose content carries the inner signature by the attestation key.
+  So the identity vouches for each attestation key every time it uses
+  one; no separate binding event is needed.
+- **Planned rotation:** post the new key on the profile. New attestations
+  use it, including for markets that opened under the old key.
+- **Compromised attestation key:** same step, post a new key. A thief with
+  only the attestation key can sign an inner `Attestation`, but can't
+  publish it as the oracle on Nostr, because that needs the identity key.
+  Open markets simply resolve under the new key. Clients therefore verify
+  the whole Nostr event (outer and inner signatures), not just the inner
+  one; anyone exporting an attestation off Nostr should export the whole
+  signed event.
+- Kind 0 is replaceable, so relays may drop old profiles. The key history
+  survives anyway: each attestation event names its inner key and is
+  signed by the identity.
 
-- `pop` (proof of possession) stops an identity from claiming someone
-  else's attestation key, and stops a stolen attestation key from being
-  claimed by a second identity without the first noticing.
-- Every market event names the attestation key that will resolve it
-  (`attestor` field and `p`-style tag). Rotation never touches an open
-  market: a market keeps its named key until it resolves, and new markets
-  name the new key. Clients accept an attestation only if its inner key is
-  the market's `attestor` and that key is bound to the oracle's identity.
-- Track record = all attestation events authored by the identity, each
-  with an inner signature from a bound key. It stays continuous across
-  attestation-key rotations because the author never changes.
+### 3.2 Rotating the identity key
 
-### 3.2 Retiring and revoking an attestation key (`K_KEYREVOKE`, regular)
+No merged NIP covers key migration, so this uses existing kinds:
 
-Signed by the identity key: `{attestation_pubkey, reason: "retired" |
-"compromised", effective_at}`.
-
-- **Retired**: no new markets name it; it still resolves the open markets
-  that already do.
-- **Compromised**: attestations under that key published after
-  `effective_at` are invalid. Open markets naming it need a decision (open
-  question 7): re-name them to a new key by a published, identity-signed
-  amendment, or refund them by complete-set merge.
-- Self-declared times (`attested_at`, Nostr `created_at`) can be
-  backdated by a thief. To pin when an attestation really existed, the
-  oracle can timestamp each one with OpenTimestamps (NIP-03, kind 1040).
-  A client then trusts an attestation from a compromised key only if it
-  was timestamped before `effective_at`.
-
-### 3.3 Rotating the identity key (`K_IDROTATE`, regular)
-
-Nostr has no merged key-migration NIP, so ork defines its own, using the
-two keys to vouch for each other:
-
-- **Planned**: the old identity signs `{successor: <new npub>}` and the new
-  identity signs `{predecessor: <old npub>}`. Clients follow the chain and
-  merge the two track records.
-- **Identity key stolen**: the current attestation key co-signs the
-  successor (`{successor, signed_by_attestation_key}`), so an oracle can
-  recover as long as one of the two keys is safe. A thief holding only the
-  identity key can't produce that co-signature.
-- **Attestation key stolen**: handled by 3.2 with the identity key.
+- **Planned:** the old identity posts a kind 1 note naming the successor
+  npub (and a `successor` field in its profile), and the new identity's
+  profile names its predecessor. Clients follow the chain and merge the
+  two track records.
+- **Identity key stolen:** the note naming the successor also carries a
+  signature by the current attestation key (in an `ork-cosign` tag), so
+  the operator can recover as long as one of the two keys is safe. A thief
+  holding only the identity key can't produce that co-signature.
 - If both claim conflicting successors, clients show the conflict and
   trust neither until the operator resolves it out of band. Losing both
   keys at once is unrecoverable by design.
@@ -131,27 +116,38 @@ two keys to vouch for each other:
 NIP-26 delegation is not used: it is marked unrecommended and relays
 don't enforce it.
 
-### 3.4 Other identity events
+### 3.3 Other identity events
 
 - Kind 0 profile (with NIP-24 `bot: true`) so ordinary clients show the
-  oracle by name, and an `ork` field listing the current attestation key.
+  oracle by name, with the `ork` field from 3.1.
 - Kind 10002 (NIP-65) lists the relays the oracle reads and writes. Clients
   send requests to those relays.
 
 ## 4. Public events
 
-All public data is signed, plain JSON in `content`, with tags for relay
-filtering. Kind numbers below are **placeholders** (marked `K_*`) until we
-agree on them; see section 9.
+All public data is signed, with tags for relay filtering. Decided by
+Asher, 2026-12-12: **existing kinds only, no new kind numbers**:
+
+| What | Kind | Standard |
+|---|---|---|
+| Profile, current attestation key | 0 | NIP-01 |
+| Relays | 10002 | NIP-65 |
+| Oracle announcement, accepted collateral mints | 38172, 38000 | NIP-87 |
+| Market definitions, keysets, reserves | 30078 (addressable app data), `d` prefixed `ork/` | NIP-78 |
+| Attestations | 1 (text note, regular) | NIP-01 |
+| Attestation timestamps | 1040 | NIP-03 (OpenTimestamps) |
+| Requests and responses | 23194 / 23195, info 13194 | NIP-47 |
+| Person-to-person token transfer | 1059 gift wraps | NIP-17 via NUT-18 |
 
 ### 4.1 Oracle announcement (NIP-87, kind 38172)
 
 Reuse NIP-87 so existing mint finders list the oracle:
 
 - `d` = the oracle's NUT-06 pubkey.
-- `u` = `nostr:<nprofile>` (identity key + relays) instead of an `https://`
-  URL. This is the one non-standard bit: NIP-87 expects a URL. Clients that
-  don't understand it simply can't connect, which is correct.
+- `u` = `nostr:<nprofile>` (identity key + relays), decided by Asher
+  2026-12-12. NIP-87 expects a URL; clients that don't understand a
+  `nostr:` one simply can't connect, which is correct. When the operator
+  also enables HTTP or Tor (5.8), those URLs are extra `u` tags.
 - `nuts` = supported NUTs, `n` = network, `t` = `ork`.
 - `content` = NUT-06 mint info JSON, plus an `ork` object: protocol
   version, accepted collateral mints, fee schedule, event types offered.
@@ -160,18 +156,17 @@ The oracle also publishes a kind 38000 recommendation for each **accepted
 collateral mint**. That makes its collateral list public and machine
 readable with an existing NIP.
 
-### 4.2 Market (event) definition (`K_MARKET`, addressable 3xxxx)
+### 4.2 Market (event) definition (kind 30078)
 
-One addressable event per market. A market is one `Event` from the core
-crate (PR 7's `trait Event`), so `d` = `Event::id()` (for difficulty,
-`e486-488`).
+One NIP-78 app-data event per market. A market is one `Event` from the
+core crate (PR 7's `trait Event`), so `d` = `ork/market/<Event::id()>`
+(for difficulty, `ork/market/e486-488`).
 
 ```json
 {
   "version": 1,
   "event_type": "btc-difficulty",
   "id": "e486-488",
-  "attestor": "<x-only hex of the attestation key that will resolve it>",
   "terms": "<Event::terms(): the canonical single-line string the attestation signs>",
   "outcomes": ["< -5%", "-5%..-1%", "-1%..+1%", "+1%..+5%", ">= +5%"],
   "resolves_at": { "block_height": 983808 },
@@ -193,16 +188,15 @@ crate (PR 7's `trait Event`), so `d` = `Event::id()` (for difficulty,
   Nostr-only unless we want it in the trait.
 - `pools` maps each collateral pool to its keysets, one per outcome
   (DESIGN.md sections 3 and 5).
-- Tags: `t` = event type, `k` = `K_KEYSET` with one `a` tag per keyset
-  event, `expiration` not set (the definition stays after resolution so
+- Tags: `t` = `ork` and the event type, one `a` tag per keyset event, `expiration` not set (the definition stays after resolution so
   attestations can point at it).
 - Being addressable, the operator *could* edit a market after users bought
   claims. Clients must pin the event id they bought against, and the
   attestation (4.4) commits to that id, so an edit is visible.
 
-### 4.3 Keysets (`K_KEYSET`, addressable 3xxxx)
+### 4.3 Keysets (kind 30078)
 
-One addressable event per keyset, `d` = keyset id, `content` = the NUT-01
+One NIP-78 event per keyset, `d` = `ork/keyset/<keyset id>`, `content` = the NUT-01
 `keys` object (`{"id", "unit", "keys": {amount: pubkey}}`), plus
 `active`/`final_expiry` per NUT-02.
 
@@ -212,28 +206,34 @@ One addressable event per keyset, `d` = keyset id, `content` = the NUT-01
 - A keyset with 64 amounts is about 5 KB of JSON; separate events keep each
   well under relay size limits even for markets with many outcomes.
 - A client checks that the keyset id it computes from the keys (NUT-02
-  derivation) matches `d`. The oracle can't later swap keys under an id.
+  derivation) matches the id in `d`. The oracle can't later swap keys under an id.
 - Retirement at resolution is a republish with `active: false`.
 
-### 4.4 Attestation (`K_ATTESTATION`, **regular** 1xxx)
+### 4.4 Attestation (kind 1)
 
-The resolution of a market. **Regular, not replaceable**: relays keep
-every one, so the oracle cannot quietly rewrite history.
+The resolution of a market, as a kind 1 note. Kind 1 is **regular, not
+replaceable**: relays keep every one, so the oracle cannot quietly rewrite
+history. It also means ordinary Nostr clients show the oracle's results in
+its feed, which is a free public track record. (No merged NIP has an
+oracle-attestation kind; NIP-88's 89 is still an open PR.)
 
-- `content` = the core `Attestation<E>` JSON (event, evidence, outcome,
-  attested_at, oracle_pubkey, signature), unchanged: it still carries its
-  own BIP-340 signature over the `ork/attestation/v3` canonical message
-  (`event=<id>|terms=<terms>|outcomes=<n>|evidence=…|outcome=<i>|…`),
-  so it verifies without Nostr (copy it into an email and it still checks).
-  The Nostr event is signed by the identity key; the inner signature is
-  by the market's `attestor` key (section 3.1).
+- `content` = one human-readable line, for example
+  `e486-488 resolved: +1% to +5% (r = +2.31%)`.
+- An `ork` tag carries the core `Attestation<E>` JSON (event, evidence,
+  outcome, attested_at, oracle_pubkey, signature), unchanged, with its
+  inner BIP-340 signature by the attestation key over the
+  `ork/attestation/v3` canonical message
+  (`event=<id>|terms=<terms>|outcomes=<n>|evidence=…|outcome=<i>|…`).
+  The note itself is signed by the identity key (section 3.1).
+- Optionally the oracle timestamps each attestation event with
+  OpenTimestamps (NIP-03, kind 1040), proving when it existed.
 - Tags: `a` = the market's address, `e` = the exact market event id the
-  attestation is for, `t` = event type, `outcome` = winning index,
+  attestation is for, `t` = `ork-attestation` and the event type, `outcome` = winning index,
   `block` (for difficulty) = the resolving height.
 - **Equivocation is provable.** Two attestations by the same oracle for the
   same market with different outcomes are a public, signed fraud proof.
   Clients should query several relays and alert on a conflict.
-- Track record = `{"kinds":[K_ATTESTATION], "authors":[identity]}`. Anyone
+- Track record = `{"kinds":[1], "authors":[identity], "#t":["ork-attestation"]}`. Anyone
   can re-run `settle(evidence)` and check the outcome; for difficulty the
   evidence is two block heights and their `nBits`, checkable against any
   node.
@@ -242,7 +242,7 @@ every one, so the oracle cannot quietly rewrite history.
   it to the core's `resolve_with(id, evidence)`, so no HTTP data source is
   needed either.
 
-### 4.5 Optional: reserves (`K_RESERVES`, replaceable 1xxxx)
+### 4.5 Optional: reserves (kind 30078, `d` = `ork/reserves/<pool>`)
 
 Per pool: outstanding complete sets, collateral held at the source mint,
 redeemed and unredeemed winners. Not a proof (the oracle could lie about
@@ -298,18 +298,22 @@ had the oracle send back tokens it made; that is ruled out by 5.1.
 
 ### 5.3 Oracle operations: NIP-47-style encrypted request/response
 
-Every operation is one request and one response, both **ephemeral**
-events (kinds 2xxxx, not stored by relays), content encrypted with
-NIP-44 v2.
+Every operation is one request and one response using NIP-47's own
+**ephemeral** kinds (not stored by relays), content encrypted with NIP-44
+v2. Reusing them follows the "existing kinds" decision: NIP-47 is a
+generic encrypted RPC with a method name, and the `p` tag addresses the
+oracle, so Lightning wallet services never see these requests. The
+oracle's kind 13194 info event lists the methods below, so NWC clients
+that wander in get `NOT_IMPLEMENTED` for anything else.
 
-Request (`K_REQ`, by the client):
+Request (kind 23194, by the client):
 
 ```
 tags:    ["p", <oracle pubkey>], ["encryption", "nip44_v2"], ["expiration", <now + 60>]
 content: nip44({ "method": "v1/swap", "params": <NUT-03 SwapRequest JSON> })
 ```
 
-Response (`K_RESP`, by the oracle):
+Response (kind 23195, by the oracle):
 
 ```
 tags:    ["p", <client pubkey>], ["e", <request id>]
@@ -346,16 +350,15 @@ NUT-19 cache, or NUT-09 restore, recovers signatures after a crash).
 No mint/melt quotes (NUT-04/05): the oracle takes no Lightning
 (DESIGN.md section 5).
 
-### 5.4 Why ephemeral events and not DMs or a DVM
+### 5.4 Why NIP-47 and not DMs or a DVM
 
 - **Ephemeral beats gift-wrapped DMs (NIP-17) for RPC.** Gift wraps are
   stored by relays and back-dated up to two days, so they need dedup and
   carry bearer data in long-lived storage. Ephemeral events vanish once
   delivered, which suits a blind-signature exchange. DMs stay right for
   person-to-person token transfer (5.2).
-- **NIP-47's shape is already familiar** to wallet developers and has a
-  stable error envelope. We reuse the shape with our own kinds, since NWC
-  kinds mean "Lightning wallet" to existing apps.
+- **NIP-47 is already familiar** to wallet developers, and has a stable
+  error envelope and an info event for capabilities.
 - **NIP-90 (DVMs)** is built around paid jobs and public results; a poor
   fit for private, synchronous mint calls.
 
@@ -398,6 +401,21 @@ against fresh keys. So:
 - Cheap reads (`info`, `keys`) are answered from the published events;
   clients should read those instead of asking.
 
+### 5.8 Optional HTTP and Tor
+
+Decided by Asher, 2026-12-12: Nostr is the only transport by default.
+An operator who wants more opts in with environment variables:
+
+- `ORK_HTTP_HOST` (for example `0.0.0.0:3338`, with `ORK_PUBLIC_URL` for
+  the announced URL): also serve the same methods as the NUT HTTP API
+  (`POST /v1/swap`, `POST /ork/v1/split`, …).
+- `ORK_TOR` (on, with a data dir for the onion key): also serve that HTTP
+  API as a Tor onion service, with no open port needed.
+
+Both are thin front ends on the same dispatcher as 5.3, so behaviour is
+identical on every transport. Each enabled transport is an extra `u` tag
+in the NIP-87 announcement (4.1). Unset, nothing listens.
+
 ## 6. Collateral from other mints
 
 Unchanged from DESIGN.md section 5, but now without a server:
@@ -436,14 +454,16 @@ Unchanged from DESIGN.md section 5, but now without a server:
 3. Relayed payouts in the core: swap at the collateral mint with the
    user's outputs, journaled (5.3). Needs a CDK wallet client for the
    collateral mint (outbound HTTPS).
-4. `ork::nostr::server`: subscribe to `K_REQ` addressed to the oracle,
+4. `ork::nostr::server`: subscribe to kind 23194 addressed to the oracle,
    decrypt, dispatch to `OracleMint<E>` (keyed by event id), cache by request hash, publish
-   `K_RESP`. Plus a publisher that keeps 4.1 to 4.3 current and posts 4.4
+   kind 23195. Plus a publisher that keeps 4.1 to 4.3 current and posts 4.4
    on resolution.
 5. `ork::nostr::client` (`NostrConnector`) and an integration test against
    a local in-process relay (`nostr-relay-builder`), covering split → swap →
    resolve → redeem with no HTTP anywhere.
-6. A small `ork` binary: `ork run` (oracle), `ork markets`, `ork split`,
+6. Optional HTTP and Tor front ends behind `ORK_HTTP_HOST` / `ORK_TOR`
+   (5.8).
+7. A small `ork` binary: `ork run` (oracle), `ork markets`, `ork split`,
    `ork redeem`.
 
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
@@ -453,25 +473,22 @@ landing first, so they use the generic market types.
 
 1. ~~**One key for Nostr and attestations?**~~ Decided (Asher,
    2026-12-11): separate keys so either can rotate (section 3).
-2. **Kind numbers.** Pick unused numbers now and propose a NIP later, or
-   align with NIP-88 (88/89) even though it's unmerged and DLC-shaped?
-   Proposal: our own numbers, chosen to avoid NIP-88's.
+2. ~~**Kind numbers.**~~ Decided (Asher, 2026-12-12): no new kinds where
+   an existing one works. Table in section 4.
 3. ~~**Ephemeral RPC vs NIP-17 DMs; oracle-made payouts?**~~ Decided
    (Asher, 2026-12-11/12): reuse NUT-18 for person-to-person token
    transfer, and deposits must never be linkable to payouts, so every
    oracle operation is blind-signed over user outputs, via the encrypted
    request/response (5.1, 5.3).
-4. **Keep an optional HTTP transport?** The dispatcher makes it cheap.
-   Proposed: Nostr only for now; HTTP later if a wallet needs it.
-5. **NIP-87 `u` as `nostr:nprofile`.** Fine for ork clients, ignored by
-   others. Or skip NIP-87 until it allows non-URL transports?
-6. **Upstream.** Worth proposing the request/response transport as a NUT
-   ("mint API over Nostr") once it works here? It isn't ork-specific.
-7. **Compromised attestation key with open markets.** Re-name them to a
-   new key by an identity-signed amendment (fast, but the identity alone
-   can then change who resolves), or refund them by merge (slow, but no
-   key can be swapped after users bought in)? Proposed: amendment, with a
-   waiting period before it takes effect so holders can merge out first.
+4. ~~**Optional HTTP transport?**~~ Decided (Asher, 2026-12-12): only when
+   the operator sets a host environment variable; Tor likewise optional
+   (5.8).
+5. ~~**NIP-87 `u` as `nostr:nprofile`.**~~ Decided (Asher, 2026-12-12):
+   yes (4.1).
+6. ~~**Upstream as a NUT?**~~ Decided (Asher, 2026-12-12): not yet.
+7. ~~**Compromised attestation key with open markets.**~~ Decided (Asher,
+   2026-12-12): the oracle posts a new key on its Nostr profile, and open
+   markets resolve under it (3.1).
 8. ~~**Collateral mint fees on relayed payouts.**~~ Decided (Asher,
    2026-12-12): the collateral mint's input fee on the payout swap comes
    out of the user's payout, quoted by `payout_quote` (5.3).
