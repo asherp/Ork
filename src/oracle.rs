@@ -7,6 +7,11 @@
 //! that wallets can hold and transfer. A complete set merges back into N sat
 //! before resolution; after it, only the winning outcome redeems.
 //!
+//! Collateral can instead be another mint's ecash, held in a
+//! [`crate::Pool`]: see [`OracleMint::split_into`], [`OracleMint::merge_from`]
+//! and [`OracleMint::redeem_from`], which relay payouts through the
+//! collateral mint so deposits can't be linked to payouts.
+//!
 //! The mint has no network code of its own. Requests, evidence and
 //! attestations can be carried over any transport.
 //!
@@ -34,6 +39,7 @@ use cdk_sqlite::mint::memory;
 use cdk_sqlite::MintSqliteDatabase;
 
 use crate::attestation::Attestation;
+use crate::collateral::{CollateralMint, Pool};
 use crate::event::{check_id, Event, Feed};
 use crate::Error;
 
@@ -336,6 +342,126 @@ impl<E: Event> OracleMint<E> {
 
         self.spend(inputs).await?;
         Ok(self.signatory.blind_sign(outputs).await?)
+    }
+
+    /// Deposit another mint's ecash into `pool` and receive a complete set.
+    ///
+    /// `inputs` are proofs from the pool's collateral mint. The oracle swaps
+    /// them at that mint at once (so they can't be spent twice), and the
+    /// set is N of every outcome, where N is their total minus the
+    /// collateral mint's input fee. `outputs[i]` are the user's blinded
+    /// messages in outcome `i`'s unit, each totalling N.
+    ///
+    /// One pool per oracle-mint for now: every pool's deposits back the
+    /// same outcome keysets.
+    pub async fn split_into<C: CollateralMint>(
+        &self,
+        pool: &Pool<C>,
+        id: &str,
+        inputs: Proofs,
+        outputs: Vec<Vec<BlindedMessage>>,
+    ) -> Result<Vec<Vec<BlindSignature>>, Error> {
+        let market = &self.open_market(id)?.event;
+        check_set_size(market, outputs.len())?;
+        let total: u64 = inputs.iter().map(|p| u64::from(p.amount)).sum();
+        let fee = pool.input_fee(&inputs).await?;
+        let amount = total.saturating_sub(fee);
+        for (i, outs) in outputs.iter().enumerate() {
+            self.expect_outputs(outs, &market.unit(i), amount)?;
+        }
+        unique_outputs(outputs.iter().flatten())?;
+
+        // TODO: journal between taking the deposit and signing, so a crash
+        // here can't keep the collateral without issuing the set.
+        let credited = pool.deposit(inputs).await?;
+        debug_assert_eq!(credited, amount);
+        let lens: Vec<usize> = outputs.iter().map(Vec::len).collect();
+        let mut sigs = self
+            .signatory
+            .blind_sign(outputs.into_iter().flatten().collect())
+            .await?
+            .into_iter();
+        Ok(lens
+            .into_iter()
+            .map(|n| sigs.by_ref().take(n).collect())
+            .collect())
+    }
+
+    /// Before resolution, return a complete set (N of every outcome) and be
+    /// paid N collateral, minus the collateral mint's fee, through `pool`.
+    ///
+    /// `outputs` are the user's blinded messages for the collateral mint's
+    /// keyset ([`Pool::quote`] says which keyset and how much). The oracle
+    /// relays them to the collateral mint and returns that mint's
+    /// signatures, so it never learns the user's secrets.
+    pub async fn merge_from<C: CollateralMint>(
+        &self,
+        pool: &Pool<C>,
+        id: &str,
+        inputs: Vec<Proofs>,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let market = &self.open_market(id)?.event;
+        check_set_size(market, inputs.len())?;
+        let mut amount = None;
+        for (i, proofs) in inputs.iter().enumerate() {
+            let got = self.verify_inputs(proofs, &market.unit(i)).await?;
+            match amount {
+                None => amount = Some(got),
+                Some(expected) if expected != got => {
+                    return Err(Error::Unbalanced { expected, got })
+                }
+                _ => {}
+            }
+        }
+        let amount = amount.ok_or(Error::Empty)?;
+        self.relay_payout(
+            pool,
+            inputs.into_iter().flatten().collect(),
+            amount,
+            outputs,
+        )
+        .await
+    }
+
+    /// After resolution, exchange winning claims for collateral paid through
+    /// `pool`, minus the oracle's redemption fee and the collateral mint's
+    /// input fee. Outputs as in [`Self::merge_from`].
+    pub async fn redeem_from<C: CollateralMint>(
+        &self,
+        pool: &Pool<C>,
+        id: &str,
+        inputs: Proofs,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let state = self.state(id)?;
+        let att = state
+            .resolution
+            .as_ref()
+            .ok_or_else(|| Error::NotResolved(id.into()))?;
+        let amount = self
+            .verify_inputs(&inputs, &state.event.unit(att.outcome))
+            .await?;
+        let owed = amount - self.redemption_fee(amount);
+        self.relay_payout(pool, inputs, owed, outputs).await
+    }
+
+    /// Reserve pool proofs and check the user's outputs, burn the claims,
+    /// then swap at the collateral mint. If the burn fails nothing moves;
+    /// if the swap fails the payout stays pending for [`Pool::retry`].
+    async fn relay_payout<C: CollateralMint>(
+        &self,
+        pool: &Pool<C>,
+        claims: Proofs,
+        amount: u64,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let reserved = pool.reserve(amount, outputs).await?;
+        if let Err(e) = self.spend(claims).await {
+            pool.release(reserved);
+            return Err(e);
+        }
+        pool.pay(reserved).await
     }
 
     fn state(&self, id: &str) -> Result<&MarketState<E>, Error> {

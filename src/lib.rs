@@ -3,6 +3,7 @@
 
 pub mod attestation;
 pub mod buckets;
+pub mod collateral;
 pub mod difficulty;
 pub mod event;
 #[cfg(feature = "nostr")]
@@ -11,6 +12,7 @@ pub mod oracle;
 
 pub use attestation::Attestation;
 pub use buckets::BucketScheme;
+pub use collateral::{CollateralMint, PayoutQuote, Pool};
 pub use event::{Categorical, Event, Feed};
 pub use oracle::{OracleConfig, OracleMint};
 
@@ -86,6 +88,13 @@ pub enum Error {
     /// Inputs were already spent.
     #[error("proofs already spent")]
     AlreadySpent,
+    /// The collateral mint refused or failed, or the pool can't pay.
+    #[error("collateral: {0}")]
+    Collateral(String),
+    /// The user's claims are burnt but the payout swap at the collateral
+    /// mint hasn't completed; finish it with [`Pool::retry`].
+    #[error("payout {0} is pending at the collateral mint; retry it")]
+    PayoutPending(u64),
     /// Attestation signature did not verify.
     #[error("attestation signature is invalid")]
     BadAttestation,
