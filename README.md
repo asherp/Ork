@@ -46,6 +46,18 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 | `resolve` / `resolve_with` | once the evidence is final | evidence, from a `Feed` or passed in | signed `Attestation`; the market's keysets retire |
 | `redeem` | after resolution | N claims in the winning outcome | N sat minus the redemption fee |
 
+### Collateral from other mints
+
+The oracle can also take its collateral as ecash from another Cashu mint, such as a sat mint or hashu. It holds that ecash in a `Pool` and reaches the other mint through the `CollateralMint` trait (keysets, keys, swap, restore) as an ordinary client. **Deposits can never be linked to payouts**:
+
+| Operation | In | Out |
+|-----------|----|-----|
+| `split_into` | N + fee of the collateral mint's ecash | a complete set of N, after the oracle swaps the deposit at the collateral mint |
+| `merge_from` | a complete set, and the user's blinded outputs for the collateral mint | the collateral mint's signatures on those outputs |
+| `redeem_from` | winning claims, and the user's blinded outputs for the collateral mint | the collateral mint's signatures, minus the redemption fee |
+
+For merges and redemptions, the oracle spends its pool at the collateral mint in a swap whose outputs are the user's own blinded messages, and relays the signatures back with their DLEQ proofs. The oracle never sees the user's secrets. The collateral mint's input fee comes out of the payout, and `Pool::quote` says how much it is. Claims are burnt before the swap. If the swap fails or its response is lost, the payout stays pending, and `Pool::retry` finishes it with the same outputs (falling back to NUT-09 restore).
+
 ### Built-in events
 
 - **`Categorical`**: a question with named outcomes, such as YES/NO or Home/Away/Draw, resolved by the oracle's declaration. The attestation proves what the oracle said and when, and the oracle's reputation backs whether it is true.
@@ -63,7 +75,7 @@ Numeric events can reuse `BucketScheme`, which splits a log change `r = ln(new /
 
 ### Not built yet
 
-A Lightning payment backend for deposits and withdrawals, a transport for the operations above (HTTP or Nostr), persistent storage for attestations, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Collateral other than `sat`, such as other mints' tokens or hashu, is a later idea.
+A Lightning payment backend for deposits and withdrawals, a transport for the operations above (HTTP or Nostr), persistent storage for attestations, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Also not built: an HTTP client for collateral mints (tests use an in-process mint), persistence for pool holdings and pending payouts, and separate keysets per collateral pool (for now one pool backs all of an oracle's outcome keysets).
 
 ### Build and test
 

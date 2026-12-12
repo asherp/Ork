@@ -467,7 +467,8 @@ Unchanged from DESIGN.md section 5, but now without a server:
 7. A small `ork` binary: `ork run` (oracle), `ork markets`, `ork split`,
    `ork redeem`.
 
-Progress: steps 1 and 2 are in (`src/nostr.rs`, `tests/nostr.rs`).
+Progress: steps 1 and 2 are in (`src/nostr.rs`, `tests/nostr.rs`). Step 3
+(relayed payouts) is in `src/collateral.rs`, `tests/collateral.rs`.
 
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.
