@@ -1,10 +1,14 @@
 //! The oracle-mint: CDK keysets and storage plus split / merge / resolve / redeem.
 //!
+//! The mint is generic over the kind of [`Event`] it runs markets on.
 //! Collateral is ordinary `sat` ecash. Depositing N sat into a market mints a
-//! complete set: N claims of every bucket. Each bucket has its own keyset
-//! (custom unit, see [`Market::unit`]), so claims are standard Cashu proofs
+//! complete set: N claims of every outcome. Each outcome has its own keyset
+//! (custom unit, see [`Event::unit`]), so claims are standard Cashu proofs
 //! that wallets can hold and transfer. A complete set merges back into N sat
-//! before resolution; after it, only the winning bucket redeems.
+//! before resolution; after it, only the winning outcome redeems.
+//!
+//! The mint has no network code of its own. Requests, evidence and
+//! attestations can be carried over any transport.
 //!
 //! This uses CDK's building blocks directly (`cdk-signatory` for keys and
 //! blind signatures, `cdk-common` types, `cdk-sqlite` storage) rather than
@@ -30,79 +34,69 @@ use cdk_sqlite::mint::memory;
 use cdk_sqlite::MintSqliteDatabase;
 
 use crate::attestation::Attestation;
-use crate::buckets::BucketScheme;
-use crate::difficulty::DifficultySource;
-use crate::market::{Market, Span};
+use crate::event::{check_id, Event, Feed};
 use crate::Error;
 
 /// Configuration for an [`OracleMint`].
 #[derive(Debug, Clone)]
-pub struct OracleConfig {
-    /// Markets offered. Keysets are created at startup, so the set is fixed
-    /// for the life of the process in this scaffold.
-    pub spans: Vec<Span>,
-    /// Bucket edges used by every market, set once.
-    pub buckets: BucketScheme,
-    /// Optional wider (or narrower) edges by span length in epochs, since a
-    /// longer span tends to move further. Falls back to `buckets`.
-    pub buckets_by_len: BTreeMap<u32, BucketScheme>,
+pub struct OracleConfig<E> {
+    /// Markets offered, one per event. Keysets are created at startup, so
+    /// the set is fixed for the life of the process in this scaffold.
+    pub events: Vec<E>,
     /// Redemption fee on winning claims, in parts per thousand (10 = 1%).
     /// Rounded up to the next whole unit.
     pub redemption_fee_ppk: u64,
 }
 
-impl OracleConfig {
-    /// Bucket scheme for a span.
-    pub fn scheme_for(&self, span: &Span) -> &BucketScheme {
-        self.buckets_by_len
-            .get(&span.len())
-            .unwrap_or(&self.buckets)
-    }
-}
-
 #[derive(Debug, Clone)]
-struct MarketState {
-    market: Market,
-    resolution: Option<Attestation>,
+struct MarketState<E: Event> {
+    event: E,
+    resolution: Option<Attestation<E>>,
 }
 
-/// A Cashu mint that issues bucketed claims on difficulty-epoch spans.
-pub struct OracleMint {
+/// A Cashu mint that issues complete sets of outcome claims on events of
+/// type `E` and redeems the winners once it has signed a resolution.
+pub struct OracleMint<E: Event> {
     db: Arc<MintSqliteDatabase>,
     signatory: DbSignatory,
     keysets: HashMap<Id, SignatoryKeySet>,
     active: HashMap<CurrencyUnit, Id>,
     oracle_key: Keypair,
     fee_ppk: u64,
-    markets: BTreeMap<Span, MarketState>,
+    markets: BTreeMap<String, MarketState<E>>,
 }
 
-impl OracleMint {
+impl<E: Event> OracleMint<E> {
     /// Build an oracle-mint backed by an in-memory database.
     ///
-    /// `seed` derives the mint's keysets (one per (span, bucket), plus `sat`);
+    /// `seed` derives the mint's keysets (one per (event, outcome), plus `sat`);
     /// `oracle_key` signs attestations. Swap `memory::empty()` for
     /// `MintSqliteDatabase::new(path)` to persist.
     pub async fn new_in_memory(
-        config: OracleConfig,
+        config: OracleConfig<E>,
         seed: &[u8],
         oracle_key: Keypair,
     ) -> Result<Self, Error> {
         let db = Arc::new(memory::empty().await?);
 
-        let markets: BTreeMap<Span, MarketState> = config
-            .spans
-            .iter()
-            .map(|span| {
-                (
-                    *span,
-                    MarketState {
-                        market: Market::new(*span, config.scheme_for(span).clone()),
-                        resolution: None,
-                    },
-                )
-            })
-            .collect();
+        let mut markets = BTreeMap::new();
+        for event in config.events {
+            let id = event.id();
+            check_id(&id)?;
+            if event.outcomes() < 2 {
+                return Err(Error::BadEvent(format!("{id} has fewer than two outcomes")));
+            }
+            if markets.contains_key(&id) {
+                return Err(Error::BadEvent(format!("duplicate event id {id}")));
+            }
+            markets.insert(
+                id,
+                MarketState {
+                    event,
+                    resolution: None,
+                },
+            );
+        }
 
         // Input fees stay at zero: the oracle's revenue is the redemption fee
         // charged in `redeem`.
@@ -110,7 +104,7 @@ impl OracleMint {
         let mut units = HashMap::new();
         units.insert(CurrencyUnit::Sat, (0, amounts.clone()));
         for state in markets.values() {
-            for unit in state.market.units() {
+            for unit in state.event.units() {
                 units.insert(unit, (0, amounts.clone()));
             }
         }
@@ -163,9 +157,14 @@ impl OracleMint {
         })
     }
 
-    /// The market on `span`, if offered.
-    pub fn market(&self, span: &Span) -> Option<&Market> {
-        self.markets.get(span).map(|s| &s.market)
+    /// The event with id `id`, if offered.
+    pub fn market(&self, id: &str) -> Option<&E> {
+        self.markets.get(id).map(|s| &s.event)
+    }
+
+    /// All offered events, by id.
+    pub fn markets(&self) -> impl Iterator<Item = &E> {
+        self.markets.values().map(|s| &s.event)
     }
 
     /// Active keyset id and public keys for `unit`.
@@ -200,8 +199,8 @@ impl OracleMint {
     }
 
     /// Resolution of a market, if it has resolved.
-    pub fn resolution(&self, span: &Span) -> Option<&Attestation> {
-        self.markets.get(span).and_then(|s| s.resolution.as_ref())
+    pub fn resolution(&self, id: &str) -> Option<&Attestation<E>> {
+        self.markets.get(id).and_then(|s| s.resolution.as_ref())
     }
 
     /// Fee charged when redeeming `amount` winning units.
@@ -209,17 +208,17 @@ impl OracleMint {
         (amount * self.fee_ppk).div_ceil(1000)
     }
 
-    /// Deposit N `sat` and receive a complete set: N claims of every bucket.
+    /// Deposit N `sat` and receive a complete set: N claims of every outcome.
     ///
-    /// `outputs[i]` are blinded messages in bucket `i`'s unit totalling N.
+    /// `outputs[i]` are blinded messages in outcome `i`'s unit totalling N.
     /// Returns the signatures in the same shape.
     pub async fn split(
         &self,
-        span: &Span,
+        id: &str,
         inputs: Proofs,
         outputs: Vec<Vec<BlindedMessage>>,
     ) -> Result<Vec<Vec<BlindSignature>>, Error> {
-        let market = &self.open_market(span)?.market;
+        let market = &self.open_market(id)?.event;
         check_set_size(market, outputs.len())?;
         let amount = self.verify_inputs(&inputs, &CurrencyUnit::Sat).await?;
         for (i, outs) in outputs.iter().enumerate() {
@@ -240,16 +239,16 @@ impl OracleMint {
             .collect())
     }
 
-    /// Before resolution, return a complete set (N of every bucket) for N sat.
+    /// Before resolution, return a complete set (N of every outcome) for N sat.
     ///
-    /// `inputs[i]` are proofs in bucket `i`'s unit; all must total N.
+    /// `inputs[i]` are proofs in outcome `i`'s unit; all must total N.
     pub async fn merge(
         &self,
-        span: &Span,
+        id: &str,
         inputs: Vec<Proofs>,
         outputs: Vec<BlindedMessage>,
     ) -> Result<Vec<BlindSignature>, Error> {
-        let market = &self.open_market(span)?.market;
+        let market = &self.open_market(id)?.event;
         check_set_size(market, inputs.len())?;
         let mut amount = None;
         for (i, proofs) in inputs.iter().enumerate() {
@@ -269,26 +268,34 @@ impl OracleMint {
         Ok(self.signatory.blind_sign(outputs).await?)
     }
 
-    /// Resolve a market from on-chain data, sign an attestation, and retire
-    /// the market's keysets (no new claims; winners can still redeem).
-    pub async fn resolve<S: DifficultySource>(
+    /// Fetch evidence for a market from `feed`, then [`Self::resolve_with`].
+    pub async fn resolve<F: Feed<E>>(
         &mut self,
-        span: &Span,
-        source: &S,
-    ) -> Result<Attestation, Error> {
-        let market = self.open_market(span)?.market.clone();
-        let start_bits = source.bits_at(span.start_height()).await?;
-        let end_bits = source.bits_at(span.end_height()).await?;
+        id: &str,
+        feed: &F,
+    ) -> Result<Attestation<E>, Error> {
+        let event = self.open_market(id)?.event.clone();
+        let evidence = feed.evidence(&event).await?;
+        self.resolve_with(id, evidence)
+    }
 
+    /// Settle a market from `evidence`, sign an attestation, and retire the
+    /// market's keysets (no new claims; winners can still redeem).
+    pub fn resolve_with(
+        &mut self,
+        id: &str,
+        evidence: E::Evidence,
+    ) -> Result<Attestation<E>, Error> {
+        let event = self.open_market(id)?.event.clone();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
-        let att = Attestation::sign(&self.oracle_key, &market, start_bits, end_bits, now)?;
+        let att = Attestation::sign(&self.oracle_key, &event, evidence, now)?;
 
-        // TODO: persist attestations and publish them (e.g. Nostr, a static
-        // feed, or a mint-info extension) so the track record is auditable.
-        for unit in market.units() {
+        // TODO: persist attestations. Publishing them is the caller's job
+        // (any transport), so the track record is auditable.
+        for unit in event.units() {
             if let Some(ks) = self
                 .active
                 .remove(&unit)
@@ -297,7 +304,7 @@ impl OracleMint {
                 ks.active = false;
             }
         }
-        if let Some(s) = self.markets.get_mut(span) {
+        if let Some(s) = self.markets.get_mut(id) {
             s.resolution = Some(att.clone());
         }
         Ok(att)
@@ -306,14 +313,17 @@ impl OracleMint {
     /// After resolution, exchange winning claims for `sat`, minus the fee.
     pub async fn redeem(
         &self,
-        span: &Span,
+        id: &str,
         inputs: Proofs,
         outputs: Vec<BlindedMessage>,
     ) -> Result<Vec<BlindSignature>, Error> {
-        let state = self.markets.get(span).ok_or(Error::UnknownMarket(*span))?;
-        let att = state.resolution.as_ref().ok_or(Error::NotResolved(*span))?;
+        let state = self.state(id)?;
+        let att = state
+            .resolution
+            .as_ref()
+            .ok_or_else(|| Error::NotResolved(id.into()))?;
         let amount = self
-            .verify_inputs(&inputs, &state.market.unit(att.bucket))
+            .verify_inputs(&inputs, &state.event.unit(att.outcome))
             .await?;
         let payout = amount - self.redemption_fee(amount);
         self.expect_outputs(&outputs, &CurrencyUnit::Sat, payout)?;
@@ -322,10 +332,16 @@ impl OracleMint {
         Ok(self.signatory.blind_sign(outputs).await?)
     }
 
-    fn open_market(&self, span: &Span) -> Result<&MarketState, Error> {
-        let state = self.markets.get(span).ok_or(Error::UnknownMarket(*span))?;
+    fn state(&self, id: &str) -> Result<&MarketState<E>, Error> {
+        self.markets
+            .get(id)
+            .ok_or_else(|| Error::UnknownMarket(id.into()))
+    }
+
+    fn open_market(&self, id: &str) -> Result<&MarketState<E>, Error> {
+        let state = self.state(id)?;
         if state.resolution.is_some() {
-            return Err(Error::AlreadyResolved(*span));
+            return Err(Error::AlreadyResolved(id.into()));
         }
         Ok(state)
     }
@@ -425,8 +441,8 @@ impl OracleMint {
     }
 }
 
-fn check_set_size(market: &Market, got: usize) -> Result<(), Error> {
-    let expected = market.buckets.len();
+fn check_set_size<E: Event>(event: &E, got: usize) -> Result<(), Error> {
+    let expected = event.outcomes();
     if got != expected {
         return Err(Error::WrongSetSize { expected, got });
     }

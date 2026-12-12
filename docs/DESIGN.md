@@ -1,11 +1,33 @@
-# ork design: difficulty span markets backed by cashu collateral
+# ork design
 
 Status: draft for review. This note records design decisions from the
-2026-12-11 discussion. Nothing here is implemented beyond what
-[PR 1](https://github.com/asherp/ork/pull/1) already does; where the
-two differ, the difference is called out.
+2026-12-11 discussion.
 
-## 1. Outcome
+## 0. Scope: a general-purpose oracle
+
+ork is a general-purpose oracle-mint built on Cashu. It runs markets on
+any event with a fixed set of mutually exclusive outcomes. Bitcoin
+difficulty is the first, simplest example, not the point of the crate.
+
+The crate is split into an event-agnostic core and examples:
+
+- **Core** (`event`, `oracle`, `attestation`, `buckets`): the `Event`
+  trait (id, outcome count, canonical terms, deterministic `settle` rule),
+  complete-set issuance with one keyset per (event, outcome), signed
+  attestations over `(terms, evidence, outcome)`, and redemption. The
+  `Feed` trait fetches evidence; `resolve_with` takes it directly.
+- **Transport-agnostic.** The core has no network code. Requests,
+  evidence and attestations are plain serde data, so they can be carried
+  over HTTP, Nostr or anything else.
+- **Examples**: `Categorical` (named outcomes, declared by the oracle) and
+  `difficulty::DifficultyEvent` (settled from block headers).
+
+Sections 1 and 2 describe the difficulty example. Sections 3 to 7 apply
+to every event; where they mention spans, buckets or epochs, read
+"event" and "outcome" for other kinds of event. Section 6 (hashu) is
+specific to events that resolve on a difficulty epoch boundary.
+
+## 1. Outcome (difficulty example)
 
 A market is named by the epoch whose difficulty it predicts. Epoch `n` is
 blocks `n * 2016 .. (n + 1) * 2016 - 1`, and its difficulty `D(n)` is set
@@ -34,7 +56,7 @@ Spans start at epoch 1 or later, since epoch 0 has no baseline.
   precomputed as a fixed-point `exp(edge)` multiplier, so every verifier
   gets the same bucket (as in PR 1).
 
-## 2. Thresholds
+## 2. Thresholds (difficulty example)
 
 - Bucket edges are fixed, in **log basis points** (lbp): 100 lbp = 0.01 in
   `ln` terms, about 1%. Example: `[-500, -100, 100, 500]`.

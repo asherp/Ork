@@ -29,25 +29,41 @@ Instead of one oracle-mint doing everything, the roles can be separated:
 
 ## This crate: `ork`
 
-`ork` is a Rust implementation of an oracle-mint built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It is an early scaffold, not ready for real funds.
+`ork` is a general-purpose oracle-mint in Rust, built on [CDK](https://github.com/cashubtc/cdk) (Cashu Development Kit) crates. It can run markets on any event with a fixed set of mutually exclusive outcomes. It is an early scaffold, not ready for real funds.
 
-Markets are on Bitcoin **difficulty change** over a span of epochs.
+### The core
 
-- Markets are named by the epoch whose difficulty they predict. Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`, and its difficulty is set by block `n * 2016`, so the market on epoch `n` resolves when epoch `n` starts. During epoch 485, the next market is `e486`.
-- A span predicts epochs `start..=end` (a single epoch is a span of one). The outcome is the log change `r = ln(D(end) / D(start - 1))`, where `D(start - 1)` is the difficulty of block `(start - 1) * 2016` and `D(end)` that of block `end * 2016`. Logs add, so a span's `r` is the sum of its epochs' `r`, and one set of edges means the same thing for any epoch.
-- **Buckets** are set once, as edges in log basis points (for example `[-500, -100, 100, 500]`, about ±1% and ±5%), and apply to every market. Longer spans can get their own wider edges. A value exactly on an edge falls in the lower bucket. UP/DOWN is a single edge at 0, where a flat retarget resolves DOWN.
-- Settlement is exact integer math on the block headers' `nBits`: each edge is precomputed as a fixed-point `exp(r)` multiplier, so every machine gets the same bucket.
-- Collateral is `sat` ecash. Every (span, bucket) pair has its own keyset, with custom units such as `e486_b3` or `e486-488_b0`, so claims are ordinary Cashu proofs.
-- Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation` carrying both `nBits` values, `r`, the edges and the winning bucket, so anyone can check it against the chain.
+- **Events.** Anything that implements the `Event` trait: a stable id, a number of outcomes, canonical terms, and a deterministic rule (`settle`) that turns evidence into the winning outcome.
+- **Complete sets.** Every (event, outcome) pair has its own keyset, with a custom unit such as `cup-final_b1` or `e486_b3`, so claims are ordinary Cashu proofs.
+- **Attestations.** Every resolution is a BIP-340 Schnorr-signed, timestamped `Attestation` carrying the event's terms, the evidence and the winning outcome. Anyone can check the signature and re-run `settle` on the evidence.
+- **Feeds.** A `Feed` fetches evidence for an event (a node, an API, an operator). You can also skip feeds and pass evidence straight to `resolve_with`.
+- **No transport.** The core has no network code. Requests, evidence and attestations are plain data, so they can travel over HTTP, Nostr or anything else.
 
 | Operation | When | In | Out |
 |-----------|------|----|-----|
-| `split` | before resolution | N sat | a complete set: N of every bucket |
+| `split` | before resolution | N sat | a complete set: N of every outcome |
 | `merge` | before resolution | a complete set | N sat |
-| `resolve` | once the span's end block is final | on-chain `nBits` | signed `Attestation`; the market's keysets retire |
-| `redeem` | after resolution | N claims in the winning bucket | N sat minus the redemption fee |
+| `resolve` / `resolve_with` | once the evidence is final | evidence, from a `Feed` or passed in | signed `Attestation`; the market's keysets retire |
+| `redeem` | after resolution | N claims in the winning outcome | N sat minus the redemption fee |
 
-Not built yet: a Lightning payment backend for deposits and withdrawals, HTTP endpoints for the operations above, persistent storage for attestations and their publication, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Hashrate-backed collateral (hashu) is a later idea; collateral is a CDK unit, so it can be added as another unit. A hashu-backed market on epoch `n` would pay out in hashu's epoch-`n` keyset (`Span::hashu_epoch`), which unlocks at the same block the market resolves.
+### Built-in events
+
+- **`Categorical`**: a question with named outcomes, such as YES/NO or Home/Away/Draw, resolved by the oracle's declaration. The attestation proves what the oracle said and when, and the oracle's reputation backs whether it is true.
+- **`difficulty::DifficultyEvent`**: Bitcoin difficulty change over a span of epochs. This is the first worked example, and a model for events anyone can re-check from public data.
+
+Numeric events can reuse `BucketScheme`, which splits a log change `r = ln(new / old)` into buckets with fixed edges in log basis points and exact integer multipliers.
+
+### Example: Bitcoin difficulty
+
+- Markets are named by the epoch whose difficulty they predict. Epoch `n` covers blocks `n * 2016` to `(n + 1) * 2016 - 1`, and its difficulty is set by block `n * 2016`, so the market on epoch `n` resolves when epoch `n` starts. During epoch 485, the next market is `e486`.
+- A span predicts epochs `start..=end` (a single epoch is a span of one). The outcome is the log change `r = ln(D(end) / D(start - 1))`, where `D(start - 1)` is the difficulty of block `(start - 1) * 2016` and `D(end)` that of block `end * 2016`. Logs add, so one set of edges means the same thing for any epoch.
+- Buckets are set once, for example `[-500, -100, 100, 500]` (about ±1% and ±5%), and longer spans can get their own wider edges (`DifficultyMarkets`). A value exactly on an edge falls in the lower bucket. UP/DOWN is a single edge at 0, where a flat retarget resolves DOWN.
+- Settlement is exact integer math on the block headers' `nBits`, so every machine gets the same bucket. The evidence is the two heights and their `nBits`.
+- A hashu-backed market on epoch `n` would pay out in hashu's epoch-`n` keyset (`Span::hashu_epoch`), which unlocks at the same block the market resolves.
+
+### Not built yet
+
+A Lightning payment backend for deposits and withdrawals, a transport for the operations above (HTTP or Nostr), persistent storage for attestations, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Collateral other than `sat`, such as other mints' tokens or hashu, is a later idea.
 
 ### Build and test
 
