@@ -211,7 +211,8 @@ One NIP-78 event per keyset, `d` = `ork/keyset/<keyset id>`, `content` = the NUT
 
 ### 4.4 Attestation (kind 1)
 
-The resolution of a market, as a kind 1 note. Kind 1 is **regular, not
+The resolution of a market, as a kind 1 note in the oracle's public feed
+(decided by Asher, 2026-12-12). Kind 1 is **regular, not
 replaceable**: relays keep every one, so the oracle cannot quietly rewrite
 history. It also means ordinary Nostr clients show the oracle's results in
 its feed, which is a free public track record. (No merged NIP has an
