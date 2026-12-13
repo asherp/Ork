@@ -11,20 +11,26 @@
 //! | Market definition | 30078 (NIP-78), `d` = `ork/market/<id>` | [`market`] | [`parse_market`] |
 //! | Keyset | 30078 (NIP-78), `d` = `ork/keyset/<id>` | [`keyset`] | [`parse_keyset`] |
 //! | Attestation | 1 (NIP-01 note, in the oracle's feed) | [`attestation`] | [`parse_attestation`] |
+//! | Methods the oracle answers | 13194 (NIP-47 info) | [`info`] | |
+//! | Request (client, fresh key) | 23194 (NIP-47) | [`request`] | [`parse_request`] |
+//! | Response | 23195 (NIP-47) | [`response`] | [`parse_response`] |
 //!
+//! Requests and responses carry [`crate::rpc`] JSON, NIP-44 v2 encrypted
+//! between the oracle's identity and the request's (fresh) key.
 //! Every event is signed by the oracle's **identity key** (its npub). The
 //! **attestation key** that signs each inner [`Attestation`] is separate
 //! and is published on the profile, so either key can rotate.
 //!
-//! Everything here is pure: no relays, no network. Publishing and the
-//! request/response server come later (docs/NOSTR.md section 8).
+//! Everything in this module is pure: no relays, no network. The
+//! [`server`] submodule (`nostr-server` feature) connects to relays,
+//! answers requests and publishes these events.
 
 use cdk_common::nuts::{Id, KeySet};
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Profile, ToBech32};
 use nostr::{
     Event as NostrEvent, EventBuilder, EventId, Keys, Kind, Metadata, PublicKey, RelayUrl, Tag,
-    TagKind,
+    TagKind, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +40,10 @@ pub use ::nostr as sdk;
 use crate::attestation::Attestation;
 use crate::difficulty::DifficultyEvent;
 use crate::event::{Categorical, Event};
+use crate::rpc;
+
+#[cfg(feature = "nostr-server")]
+pub mod server;
 
 /// NIP-01 profile metadata.
 pub const PROFILE_KIND: u16 = 0;
@@ -45,6 +55,15 @@ pub const APP_DATA_KIND: u16 = 30078;
 pub const ANNOUNCE_KIND: u16 = 38172;
 /// NIP-87 mint recommendation.
 pub const RECOMMEND_KIND: u16 = 38000;
+
+/// NIP-47 info event: the methods the oracle answers.
+pub const INFO_KIND: u16 = 13194;
+/// NIP-47 request, ephemeral, encrypted to the oracle.
+pub const REQUEST_KIND: u16 = 23194;
+/// NIP-47 response, ephemeral, encrypted to the requester.
+pub const RESPONSE_KIND: u16 = 23195;
+/// Value of the `encryption` tag on requests, responses and the info event.
+pub const ENCRYPTION: &str = "nip44_v2";
 
 /// Hashtag on every ork event.
 pub const ORK_TAG: &str = "ork";
@@ -84,6 +103,15 @@ pub enum Error {
     /// The payload is inconsistent with itself or its tags.
     #[error("invalid payload: {0}")]
     Invalid(String),
+    /// A request is expired, lacks proof of work, or is too large.
+    #[error("refused: {0}")]
+    Refused(String),
+    /// Relay or connection failure.
+    #[error("relay: {0}")]
+    Relay(String),
+    /// The oracle-mint refused an operation.
+    #[error("oracle: {0}")]
+    Oracle(crate::Error),
     /// The inner attestation failed [`Attestation::verify`].
     #[error("attestation: {0}")]
     Attestation(#[from] crate::Error),
@@ -453,6 +481,133 @@ pub fn parse_attestation<E: EventType>(
         return Err(Error::Invalid("a tag doesn't name this market".into()));
     }
     Ok(att)
+}
+
+// ---------------------------------------------------------------------------
+// Requests and responses (kinds 13194, 23194, 23195; NIP-47 shapes)
+
+/// NIP-47 kind 13194 info event: `content` is the space-separated list of
+/// methods the oracle answers, so NWC-style clients can see what's offered.
+pub fn info(identity: &Keys, methods: &[&str]) -> Result<NostrEvent, Error> {
+    EventBuilder::new(Kind::from(INFO_KIND), methods.join(" "))
+        .tags([
+            Tag::custom(TagKind::custom("encryption"), [ENCRYPTION]),
+            Tag::hashtag(ORK_TAG),
+        ])
+        .sign_with_keys(identity)
+        .map_err(nostr_err)
+}
+
+/// Kind 23194 request to `oracle`, signed by `client` and encrypted to the
+/// oracle. Use a **fresh key per request**, never your npub, so requests
+/// can't be linked to each other or to you (docs/NOSTR.md section 5.5).
+/// Expires `ttl` seconds from now; `pow` is NIP-13 difficulty (0 = none).
+/// To retry, send the identical [`rpc::Request`] again (same outputs).
+pub fn request(
+    client: &Keys,
+    oracle: &PublicKey,
+    req: &rpc::Request,
+    ttl: u64,
+    pow: u8,
+) -> Result<NostrEvent, Error> {
+    let content = nostr::nips::nip44::encrypt(
+        client.secret_key(),
+        oracle,
+        serde_json::to_string(req)?,
+        nostr::nips::nip44::Version::V2,
+    )
+    .map_err(nostr_err)?;
+    let mut builder = EventBuilder::new(Kind::from(REQUEST_KIND), content).tags([
+        Tag::public_key(*oracle),
+        Tag::custom(TagKind::custom("encryption"), [ENCRYPTION]),
+        Tag::expiration(Timestamp::now() + ttl),
+    ]);
+    if pow > 0 {
+        builder = builder.pow(pow);
+    }
+    builder.sign_with_keys(client).map_err(nostr_err)
+}
+
+/// Check a kind 23194 request addressed to `identity` and decrypt it.
+///
+/// Refuses (with [`Error::Refused`]) a request that is expired, larger than
+/// `max_bytes`, or under `min_pow` bits of NIP-13 work. A request that
+/// decrypts but isn't a valid [`rpc::Request`] is an [`Error::Json`]; the
+/// server answers that one with an error, and drops the others.
+pub fn parse_request(
+    event: &NostrEvent,
+    identity: &Keys,
+    max_bytes: usize,
+    min_pow: u8,
+) -> Result<rpc::Request, Error> {
+    if event.kind != Kind::from(REQUEST_KIND) {
+        return Err(Error::Unexpected(format!(
+            "kind {} instead of {REQUEST_KIND}",
+            event.kind.as_u16()
+        )));
+    }
+    if event.content.len() > max_bytes {
+        return Err(Error::Refused("request too large".into()));
+    }
+    event.verify().map_err(|_| Error::BadSignature)?;
+    if tag_value(event, "p") != Some(identity.public_key().to_hex().as_str()) {
+        return Err(Error::Unexpected("not addressed to this oracle".into()));
+    }
+    if event.is_expired() {
+        return Err(Error::Refused("expired".into()));
+    }
+    if min_pow > 0 && !event.check_pow(min_pow) {
+        return Err(Error::Refused(format!("needs {min_pow} bits of work")));
+    }
+    if let Some(enc) = tag_value(event, "encryption") {
+        if enc != ENCRYPTION {
+            return Err(Error::Unexpected(format!("unsupported encryption {enc}")));
+        }
+    }
+    let plain = nostr::nips::nip44::decrypt(identity.secret_key(), &event.pubkey, &event.content)
+        .map_err(nostr_err)?;
+    Ok(serde_json::from_str(&plain)?)
+}
+
+/// Kind 23195 response to `request`, encrypted to its author, with `p` =
+/// the requester and `e` = the request id.
+pub fn response(
+    identity: &Keys,
+    request: &NostrEvent,
+    resp: &rpc::Response,
+) -> Result<NostrEvent, Error> {
+    let content = nostr::nips::nip44::encrypt(
+        identity.secret_key(),
+        &request.pubkey,
+        serde_json::to_string(resp)?,
+        nostr::nips::nip44::Version::V2,
+    )
+    .map_err(nostr_err)?;
+    EventBuilder::new(Kind::from(RESPONSE_KIND), content)
+        .tags([
+            Tag::public_key(request.pubkey),
+            Tag::event(request.id),
+            Tag::custom(TagKind::custom("encryption"), [ENCRYPTION]),
+        ])
+        .sign_with_keys(identity)
+        .map_err(nostr_err)
+}
+
+/// Check a kind 23195 response from `oracle` to the request `request_id`
+/// that `client` sent, and decrypt it.
+pub fn parse_response(
+    event: &NostrEvent,
+    client: &Keys,
+    oracle: &PublicKey,
+    request_id: &EventId,
+) -> Result<rpc::Response, Error> {
+    check(event, RESPONSE_KIND, oracle)?;
+    if tag_value(event, "e") != Some(request_id.to_hex().as_str()) {
+        return Err(Error::Unexpected("response to another request".into()));
+    }
+    let plain = nostr::nips::nip44::decrypt(client.secret_key(), oracle, &event.content)
+        .map_err(nostr_err)?;
+    Ok(serde_json::from_str(&plain)?)
 }
 
 // ---------------------------------------------------------------------------

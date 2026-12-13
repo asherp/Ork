@@ -64,7 +64,7 @@ pub trait CollateralMint: Send + Sync {
 }
 
 /// What a payout of `amount` collateral would pay right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PayoutQuote {
     /// Keyset of the collateral mint the user's outputs must be in.
     pub keyset_id: Id,

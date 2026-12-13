@@ -1,7 +1,7 @@
 # Running ork entirely over Nostr
 
-Status: draft for review; Asher's decisions of 2026-12-11/12 are folded in
-(section 9). Nothing here is implemented. This note proposes
+Status: Asher's decisions of 2026-12-11/12 are folded in (section 9).
+Plan steps 1 to 4 are implemented (section 8). This note proposes
 how an ork oracle can run with **no HTTP server**: no domain, no TLS
 certificate, no open port. The oracle is a process holding a Nostr key that
 talks to relays, and everything a user needs (what markets exist, their
@@ -332,10 +332,22 @@ handlers is mechanical:
 | `v1/swap` | NUT-03 | same-keyset only (DESIGN.md section 4) |
 | `v1/checkstate` | NUT-07 | |
 | `v1/restore` | NUT-09 | |
-| `ork/v1/split` | collateral proofs + blinded outputs per outcome keyset | the oracle swaps the collateral at its source mint, then signs the outputs |
-| `ork/v1/payout_quote` | pool, amount | the collateral mint's current keyset and input fee. The fee comes out of the user's payout: outputs total N (minus the oracle's fee on redeem) minus the collateral mint's fee |
-| `ork/v1/merge` | one input set per outcome + blinded outputs for the **collateral mint's** keyset | relayed payout (below) |
-| `ork/v1/redeem` | winning proofs + blinded outputs for the collateral mint's keyset | relayed payout, minus the fee |
+| `ork/v1/split` | `{market, inputs, outputs: [[…] per outcome]}` | the oracle swaps the collateral at its source mint, then signs the outputs. Result `{signatures: [[…] per outcome]}` |
+| `ork/v1/payout_quote` | `{market, amount}` (claims returned) | `{keyset_id, amount, fee, payout}`: the collateral mint's keyset, the amount owed (net of the oracle's fee if the market has resolved, so this quotes a redeem; before that, a merge), that mint's input fee, and what the user's outputs must total |
+| `ork/v1/merge` | `{market, inputs: [proofs per outcome], outputs}`, outputs for the **collateral mint's** keyset | relayed payout (below). Result `{signatures}` |
+| `ork/v1/redeem` | `{market, inputs, outputs}`, winning proofs + outputs for the collateral mint's keyset | relayed payout, minus the fee. Result `{signatures}` |
+
+Errors are the NUT `{code, detail}` object with NUT codes where a NUT
+defines one (11001 already spent, 11005 unbalanced, 11009 mixed keysets,
+12001 unknown keyset…), and ork's own codes otherwise, in a range no NUT
+uses: 40000 bad request, 40001 unknown market, 40002 already resolved,
+40003 not resolved, 40004 wrong set size, 40005 collateral mint failed,
+40006 payout pending (retry the identical request), 40010 method not
+implemented (what NWC clients that wander in get).
+
+The oracle-mint now stores every blind signature it gives, in the same
+database transaction that marks the inputs spent, so `v1/restore` works and
+an output is never signed twice.
 
 **Relayed payouts.** For merge and redeem the oracle spends its pool
 proofs at the collateral mint in a NUT-03 swap whose *outputs are the
@@ -468,7 +480,14 @@ Unchanged from DESIGN.md section 5, but now without a server:
    `ork redeem`.
 
 Progress: steps 1 and 2 are in (`src/nostr.rs`, `tests/nostr.rs`). Step 3
-(relayed payouts) is in `src/collateral.rs`, `tests/collateral.rs`.
+(relayed payouts) is in `src/collateral.rs`, `tests/collateral.rs`. Step 4
+is in: the transport-free dispatcher `src/rpc.rs` (every method above, the
+retry cache, limits; `tests/rpc.rs`), the request/response/info events in
+`src/nostr.rs`, and `ork::nostr::server` behind the `nostr-server` feature
+(`src/nostr/server.rs`): it answers requests, publishes the catalog, and
+posts attestations on resolution. `tests/nostr_server.rs` already runs
+split → swap → resolve → redeem through an in-process relay, so step 5 is
+mostly the client side (`NostrConnector`).
 
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.

@@ -87,10 +87,12 @@ cargo test
 
 ### Nostr (`nostr` feature)
 
-An oracle can run with no server at all: everything it publishes and every operation travels over Nostr relays. The design is in [docs/NOSTR.md](docs/NOSTR.md). So far the `nostr` feature builds and verifies the oracle's public events, all on existing Nostr kinds: its profile naming the current attestation key, a NIP-87 announcement with a `nostr:` address, market and keyset definitions (NIP-78), and attestations as notes in the oracle's public feed. Publishing to relays and the encrypted request/response for mint operations come next.
+An oracle can run with no server at all: everything it publishes and every operation travels over Nostr relays. The design is in [docs/NOSTR.md](docs/NOSTR.md). So far the `nostr` feature builds and verifies the oracle's public events, all on existing Nostr kinds: its profile naming the current attestation key, a NIP-87 announcement with a `nostr:` address, market and keyset definitions (NIP-78), and attestations as notes in the oracle's public feed. It also builds and checks the encrypted request and response events (NIP-47 kinds 23194/23195, NIP-44 v2) that carry every mint operation.
+
+The `nostr-server` feature runs the oracle on relays: `ork::nostr::server::Server` answers requests (swap, checkstate, restore, split, payout quote, merge, redeem), publishes the oracle's profile, announcement, keysets and markets, and posts each attestation when a market resolves. Requests are dispatched by `ork::rpc`, which has no transport of its own, so an optional HTTP front end can reuse it. Retrying an identical request is always safe.
 
 ```sh
-cargo test --features nostr
+cargo test --all-features
 ```
 
 ### Publish to crates.io
