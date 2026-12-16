@@ -205,6 +205,28 @@ async fn every_method_end_to_end() {
         .await
         .unwrap();
     assert_eq!(q.amount, 999 - w.om.redemption_fee(999));
+    // Naming the mint (any address form) and unit selects the same pool;
+    // another mint or unit is refused.
+    let named: PayoutQuote = w
+        .call(
+            "ork/v1/payout_quote",
+            &serde_json::json!({"market": MARKET, "amount": 999,
+                "mint": "COLLATERAL.test/", "unit": "sat"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(named, q);
+    for other in [
+        serde_json::json!({"market": MARKET, "amount": 999, "mint": "https://other.test"}),
+        serde_json::json!({"market": MARKET, "amount": 999, "unit": "usd"}),
+    ] {
+        let e = w
+            .call::<PayoutQuote>("ork/v1/payout_quote", &other)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), codes::UNKNOWN_POOL);
+    }
+
     let out = premint(q.keyset_id, q.payout);
     let redeem = RedeemRequest {
         market: MARKET.into(),

@@ -36,8 +36,9 @@ use std::sync::Mutex;
 
 use cdk_common::error::{ErrorCode, ErrorResponse};
 use cdk_common::nuts::{
-    BlindSignature, BlindedMessage, CheckStateRequest, CheckStateResponse, Id, KeysResponse,
-    KeysetResponse, Proofs, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+    BlindSignature, BlindedMessage, CheckStateRequest, CheckStateResponse, CurrencyUnit, Id,
+    KeysResponse, KeysetResponse, Proofs, RestoreRequest, RestoreResponse, SwapRequest,
+    SwapResponse,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,8 @@ pub mod codes {
     /// Claims are burnt but the payout swap is pending: retry the
     /// identical request (same outputs) to finish it.
     pub const PAYOUT_PENDING: u16 = 40006;
+    /// No collateral pool for the requested mint and unit.
+    pub const UNKNOWN_POOL: u16 = 40007;
     /// The method isn't one of [`super::METHODS`].
     pub const NOT_IMPLEMENTED: u16 = 40010;
     /// Anything else.
@@ -185,6 +188,37 @@ pub struct PayoutQuoteRequest {
     /// Claims being returned: N of each outcome for a merge, the winning
     /// claims for a redemption.
     pub amount: u64,
+    /// Collateral mint to be paid from: its domain or URL, its Nostr
+    /// pubkey (hex, `npub`, `nprofile`, `nostr:`), or its onion address.
+    /// Optional while the oracle has one pool, which it defaults to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint: Option<String>,
+    /// Collateral unit at that mint (a mint can have several). Optional
+    /// while the oracle has one pool, which it defaults to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<CurrencyUnit>,
+}
+
+/// Normalize a mint address for comparison: drop the scheme (`https://`,
+/// `http://`, `nostr:`), any trailing slash, and case. Domains, onion
+/// addresses and Nostr keys then compare as plain strings.
+pub fn normalize_mint(address: &str) -> String {
+    let a = address.trim().to_ascii_lowercase();
+    let a = ["https://", "http://", "nostr:"]
+        .iter()
+        .find_map(|p| a.strip_prefix(p))
+        .unwrap_or(&a);
+    a.trim_end_matches('/').to_string()
+}
+
+/// Whether a quote's optional `mint` and `unit` select `pool`.
+fn selects<C: CollateralMint>(
+    pool: &Pool<C>,
+    mint: Option<&str>,
+    unit: Option<&CurrencyUnit>,
+) -> bool {
+    mint.is_none_or(|m| normalize_mint(m) == normalize_mint(&pool.mint().url()))
+        && unit.is_none_or(|u| u == pool.unit())
 }
 
 /// `ork/v1/merge` params: return a complete set before resolution.
@@ -373,6 +407,18 @@ impl Rpc {
                 Err(e) => Err(e),
             },
             "ork/v1/payout_quote" => match params::<PayoutQuoteRequest>(req) {
+                Ok(p) if !selects(pool, p.mint.as_deref(), p.unit.as_ref()) => Err(error(
+                    codes::UNKNOWN_POOL,
+                    format!(
+                        "no collateral pool for mint {} unit {}; this oracle pays from {}",
+                        p.mint.as_deref().unwrap_or("(any)"),
+                        p.unit
+                            .as_ref()
+                            .map(|u| u.to_string())
+                            .unwrap_or("(any)".into()),
+                        pool.name()
+                    ),
+                )),
                 Ok(p) => oracle
                     .payout_quote(pool, &p.market, p.amount)
                     .await

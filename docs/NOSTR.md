@@ -333,7 +333,7 @@ handlers is mechanical:
 | `v1/checkstate` | NUT-07 | |
 | `v1/restore` | NUT-09 | |
 | `ork/v1/split` | `{market, inputs, outputs: [[…] per outcome]}` | the oracle swaps the collateral at its source mint, then signs the outputs. Result `{signatures: [[…] per outcome]}` |
-| `ork/v1/payout_quote` | `{market, amount}` (claims returned) | `{keyset_id, amount, fee, payout}`: the collateral mint's keyset, the amount owed (net of the oracle's fee if the market has resolved, so this quotes a redeem; before that, a merge), that mint's input fee, and what the user's outputs must total |
+| `ork/v1/payout_quote` | `{market, amount, mint?, unit?}` (claims returned; `mint` is the collateral mint's domain, Nostr key or onion address, and `unit` its unit there, both defaulting to the oracle's one pool for now) | `{keyset_id, amount, fee, payout}`: the collateral mint's keyset, the amount owed (net of the oracle's fee if the market has resolved, so this quotes a redeem; before that, a merge), that mint's input fee, and what the user's outputs must total |
 | `ork/v1/merge` | `{market, inputs: [proofs per outcome], outputs}`, outputs for the **collateral mint's** keyset | relayed payout (below). Result `{signatures}` |
 | `ork/v1/redeem` | `{market, inputs, outputs}`, winning proofs + outputs for the collateral mint's keyset | relayed payout, minus the fee. Result `{signatures}` |
 
@@ -342,7 +342,7 @@ defines one (11001 already spent, 11005 unbalanced, 11009 mixed keysets,
 12001 unknown keyset…), and ork's own codes otherwise, in a range no NUT
 uses: 40000 bad request, 40001 unknown market, 40002 already resolved,
 40003 not resolved, 40004 wrong set size, 40005 collateral mint failed,
-40006 payout pending (retry the identical request), 40010 method not
+40006 payout pending (retry the identical request), 40007 no pool for that mint and unit, 40010 method not
 implemented (what NWC clients that wander in get).
 
 The oracle-mint now stores every blind signature it gives, in the same
