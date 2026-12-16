@@ -29,7 +29,8 @@ use cdk_common::bitcoin::secp256k1::{Keypair, XOnlyPublicKey};
 use cdk_common::mint::Operation;
 use cdk_common::nuts::nut02::KeySetVersion;
 use cdk_common::nuts::{
-    BlindSignature, BlindedMessage, CurrencyUnit, Id, Keys, Proofs, ProofsMethods, State,
+    BlindSignature, BlindedMessage, CurrencyUnit, Id, KeySet, KeySetInfo, Keys, ProofState, Proofs,
+    ProofsMethods, PublicKey, State,
 };
 use cdk_common::state::check_state_transition;
 use cdk_common::Amount;
@@ -39,7 +40,7 @@ use cdk_sqlite::mint::memory;
 use cdk_sqlite::MintSqliteDatabase;
 
 use crate::attestation::Attestation;
-use crate::collateral::{CollateralMint, Pool};
+use crate::collateral::{CollateralMint, PayoutQuote, Pool};
 use crate::event::{check_id, Event, Feed};
 use crate::Error;
 
@@ -190,6 +191,47 @@ impl<E: Event> OracleMint<E> {
         self.keysets.get(id).map(Into::into)
     }
 
+    /// Keyset of each outcome of market `id`, in outcome order (retired
+    /// ones too, after resolution).
+    pub fn outcome_keysets(&self, id: &str) -> Option<Vec<Id>> {
+        let event = &self.markets.get(id)?.event;
+        event
+            .units()
+            .iter()
+            .map(|unit| {
+                self.active.get(unit).copied().or_else(|| {
+                    self.keysets
+                        .values()
+                        .filter(|ks| &ks.unit == unit)
+                        .map(|ks| ks.id)
+                        .max()
+                })
+            })
+            .collect()
+    }
+
+    /// NUT-02 info for every keyset this mint knows, active or not.
+    pub fn keyset_infos(&self) -> Vec<KeySetInfo> {
+        let mut infos: Vec<KeySetInfo> = self
+            .keysets
+            .values()
+            .map(|ks| cdk_common::mint::MintKeySetInfo::from(ks).into())
+            .collect();
+        infos.sort_by_key(|k| k.id);
+        infos
+    }
+
+    /// NUT-01 keys of every active keyset.
+    pub fn active_keysets(&self) -> Vec<KeySet> {
+        let mut sets: Vec<KeySet> = self
+            .active
+            .values()
+            .filter_map(|id| self.keyset(id))
+            .collect();
+        sets.sort_by_key(|k| k.id);
+        sets
+    }
+
     /// Issue `sat` ecash for already-received collateral.
     ///
     /// Stand-in for a Lightning deposit flow: only call this after payment
@@ -202,7 +244,7 @@ impl<E: Event> OracleMint<E> {
         if sum == 0 {
             return Err(Error::Empty);
         }
-        Ok(self.signatory.blind_sign(outputs).await?)
+        self.spend_and_sign(Proofs::new(), outputs).await
     }
 
     /// The oracle's attestation public key (x-only).
@@ -238,11 +280,9 @@ impl<E: Event> OracleMint<E> {
         }
         unique_outputs(outputs.iter().flatten())?;
 
-        self.spend(inputs).await?;
         let lens: Vec<usize> = outputs.iter().map(Vec::len).collect();
         let mut sigs = self
-            .signatory
-            .blind_sign(outputs.into_iter().flatten().collect())
+            .spend_and_sign(inputs, outputs.into_iter().flatten().collect())
             .await?
             .into_iter();
         Ok(lens
@@ -276,8 +316,8 @@ impl<E: Event> OracleMint<E> {
         let amount = amount.ok_or(Error::Empty)?;
         self.expect_outputs(&outputs, &CurrencyUnit::Sat, amount)?;
 
-        self.spend(inputs.into_iter().flatten().collect()).await?;
-        Ok(self.signatory.blind_sign(outputs).await?)
+        self.spend_and_sign(inputs.into_iter().flatten().collect(), outputs)
+            .await
     }
 
     /// Fetch evidence for a market from `feed`, then [`Self::resolve_with`].
@@ -340,8 +380,79 @@ impl<E: Event> OracleMint<E> {
         let payout = amount - self.redemption_fee(amount);
         self.expect_outputs(&outputs, &CurrencyUnit::Sat, payout)?;
 
-        self.spend(inputs).await?;
-        Ok(self.signatory.blind_sign(outputs).await?)
+        self.spend_and_sign(inputs, outputs).await
+    }
+
+    /// NUT-03 swap within one keyset: proofs in, fresh proofs of the same
+    /// keyset out, amounts equal. Outcome claims can change hands this way
+    /// but never turn into another outcome or market (DESIGN.md section 4).
+    /// Closed once the keyset retires at resolution.
+    pub async fn swap(
+        &self,
+        inputs: Proofs,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        let keyset = inputs.first().ok_or(Error::Empty)?.keyset_id;
+        if inputs.iter().any(|p| p.keyset_id != keyset)
+            || outputs.iter().any(|o| o.keyset_id != keyset)
+        {
+            return Err(Error::MixedKeysets);
+        }
+        let unit = self
+            .keysets
+            .get(&keyset)
+            .ok_or(Error::BadKeyset(keyset))?
+            .unit
+            .clone();
+        let amount = self.verify_inputs(&inputs, &unit).await?;
+        self.expect_outputs(&outputs, &unit, amount)?;
+        self.spend_and_sign(inputs, outputs).await
+    }
+
+    /// NUT-07 state of each proof, by its `Y`.
+    pub async fn check_state(&self, ys: &[PublicKey]) -> Result<Vec<ProofState>, Error> {
+        use cdk_common::database::mint::ProofsDatabase;
+
+        let states = self.db.get_proofs_states(ys).await?;
+        Ok(ys
+            .iter()
+            .zip(states)
+            .map(|(y, s)| ProofState::from((*y, s.unwrap_or(State::Unspent))))
+            .collect())
+    }
+
+    /// NUT-09 restore: the signatures this mint already gave for any of
+    /// `outputs`, with the outputs they belong to.
+    pub async fn restore(
+        &self,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<(Vec<BlindedMessage>, Vec<BlindSignature>), Error> {
+        use cdk_common::database::mint::SignaturesDatabase;
+
+        let bs: Vec<PublicKey> = outputs.iter().map(|o| o.blinded_secret).collect();
+        let found = self.db.get_blind_signatures(&bs).await?;
+        Ok(outputs
+            .into_iter()
+            .zip(found)
+            .filter_map(|(o, s)| s.map(|s| (o, s)))
+            .unzip())
+    }
+
+    /// What merging (before resolution) or redeeming (after) `claims` units
+    /// of market `id` would pay through `pool` right now: the collateral
+    /// mint's keyset for the user's outputs and the total they must have.
+    pub async fn payout_quote<C: CollateralMint>(
+        &self,
+        pool: &Pool<C>,
+        id: &str,
+        claims: u64,
+    ) -> Result<PayoutQuote, Error> {
+        let state = self.state(id)?;
+        let owed = match state.resolution {
+            Some(_) => claims - self.redemption_fee(claims),
+            None => claims,
+        };
+        pool.quote(owed).await
     }
 
     /// Deposit another mint's ecash into `pool` and receive a complete set.
@@ -377,8 +488,7 @@ impl<E: Event> OracleMint<E> {
         debug_assert_eq!(credited, amount);
         let lens: Vec<usize> = outputs.iter().map(Vec::len).collect();
         let mut sigs = self
-            .signatory
-            .blind_sign(outputs.into_iter().flatten().collect())
+            .spend_and_sign(Proofs::new(), outputs.into_iter().flatten().collect())
             .await?
             .into_iter();
         Ok(lens
@@ -545,17 +655,61 @@ impl<E: Event> OracleMint<E> {
         Ok(())
     }
 
-    /// Mark proofs spent in one transaction; fails if any was seen before.
+    /// Sign `outputs`, then in one database transaction mark `proofs` spent
+    /// and store the signatures (for NUT-09 restore). If the proofs turn
+    /// out to be spent, or an output was signed before, nothing commits and
+    /// the signatures are dropped unreturned.
     ///
-    /// TODO: no pending state or crash recovery between spending and
-    /// signing, and blind signatures aren't stored for NUT-09 restore. Port
-    /// these operations onto a saga, as CDK's swap does, before real funds.
+    /// TODO: the deposit in `split_into` still happens before this, outside
+    /// the transaction. Port that onto a saga before real funds.
+    async fn spend_and_sign(
+        &self,
+        proofs: Proofs,
+        outputs: Vec<BlindedMessage>,
+    ) -> Result<Vec<BlindSignature>, Error> {
+        use cdk_common::database::mint::SignaturesDatabase;
+        use cdk_common::database::MintDatabase;
+
+        let bs: Vec<PublicKey> = outputs.iter().map(|o| o.blinded_secret).collect();
+        if self
+            .db
+            .get_blind_signatures(&bs)
+            .await?
+            .iter()
+            .any(Option::is_some)
+        {
+            return Err(Error::AlreadySigned);
+        }
+        let sigs = self.signatory.blind_sign(outputs).await?;
+        let mut tx = self.db.begin_transaction().await?;
+        if !proofs.is_empty() {
+            Self::spend_in(&mut tx, proofs).await?;
+        }
+        tx.add_blind_signatures(&bs, &sigs, None)
+            .await
+            .map_err(|_| Error::AlreadySigned)?;
+        tx.commit().await?;
+        Ok(sigs)
+    }
+
+    /// Mark proofs spent in one transaction; fails if any was seen before.
     async fn spend(&self, proofs: Proofs) -> Result<(), Error> {
         use cdk_common::database::MintDatabase;
 
+        let mut tx = self.db.begin_transaction().await?;
+        Self::spend_in(&mut tx, proofs).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn spend_in(
+        tx: &mut Box<
+            dyn cdk_common::database::mint::Transaction<cdk_common::database::Error> + Send + Sync,
+        >,
+        proofs: Proofs,
+    ) -> Result<(), Error> {
         let total = proofs.total_amount()?;
         let ys = proofs.ys()?;
-        let mut tx = self.db.begin_transaction().await?;
         tx.add_proofs(
             proofs,
             None,
@@ -568,7 +722,6 @@ impl<E: Event> OracleMint<E> {
         tx.update_proofs_state(&mut acquired, State::Spent)
             .await
             .map_err(|_| Error::AlreadySpent)?;
-        tx.commit().await?;
         Ok(())
     }
 }

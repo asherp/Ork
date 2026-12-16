@@ -21,12 +21,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-nostr = { version = "0.44", optional = true, default-features = false, features = ["std"] }
+nostr = { version = "0.44", optional = true, default-features = false, features = ["std", "nip44"] }
+nostr-sdk = { version = "0.44", optional = true, default-features = false }
+tokio = { version = "1", optional = true, features = ["sync", "time", "rt", "macros"] }
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+nostr-relay-builder = "0.44"
+nostr-sdk = { version = "0.44", default-features = false }
 
 [features]
 # Run the oracle over Nostr: build and verify its profile, NIP-87
 # announcement, market, keyset and attestation events (docs/NOSTR.md).
 nostr = ["dep:nostr"]
+# The request/response server and publisher that talk to relays
+# (docs/NOSTR.md section 5.3, plan step 4). Implies `nostr`.
+nostr-server = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]

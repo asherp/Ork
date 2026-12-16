@@ -9,6 +9,7 @@ pub mod event;
 #[cfg(feature = "nostr")]
 pub mod nostr;
 pub mod oracle;
+pub mod rpc;
 
 pub use attestation::Attestation;
 pub use buckets::BucketScheme;
@@ -85,6 +86,18 @@ pub enum Error {
     /// The same input or output appears twice.
     #[error("duplicate inputs or outputs")]
     Duplicate,
+    /// Request params missing or malformed.
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    /// A request exceeded an abuse limit.
+    #[error("limit: {0}")]
+    Limit(String),
+    /// Inputs (or outputs) of a swap span more than one keyset.
+    #[error("swap inputs and outputs must all be in one keyset")]
+    MixedKeysets,
+    /// An output was already signed (NUT-03: never sign a blinded message twice).
+    #[error("outputs already signed")]
+    AlreadySigned,
     /// Inputs were already spent.
     #[error("proofs already spent")]
     AlreadySpent,
