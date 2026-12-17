@@ -158,3 +158,30 @@ async fn http_mint_speaks_nut_json() {
         .unwrap_err();
     assert!(err.to_string().contains("Token already spent"), "{err}");
 }
+
+#[tokio::test]
+async fn quorum_needs_every_source_to_agree() {
+    use ork::chain::Quorum;
+    let a = serve(esplora(4040)).await;
+    let b = serve(esplora(4100)).await;
+    // A third source that lies about block 4032's difficulty.
+    let liar: Arc<Route> = Arc::new(|m, path, body| {
+        if path == format!("/api/block/{H4032}") {
+            return (200, r#"{"bits": 437256191}"#.into());
+        }
+        esplora(4040)(m, path, body)
+    });
+    let c = serve(liar).await;
+    let src = |base: &str| Chain::esplora(format!("{base}/api")).with_confirmations(6);
+
+    let honest = Quorum::new(vec![src(&a), src(&b)]).unwrap();
+    honest.check_network(&TESTNET5).await.unwrap();
+    assert_eq!(honest.tip_height().await.unwrap(), 4040, "lowest tip");
+    assert_eq!(honest.bits_at(4032).await.unwrap(), 0x1a03ffff);
+
+    let mixed = Quorum::new(vec![src(&a), src(&c)]).unwrap();
+    assert!(matches!(mixed.bits_at(2016).await, Ok(0x1a0fffff)));
+    let e = mixed.bits_at(4032).await.unwrap_err();
+    assert!(e.to_string().contains("disagree"), "{e}");
+    assert!(Quorum::new(vec![]).is_err());
+}

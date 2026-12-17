@@ -307,3 +307,78 @@ fn chain_err(msg: String) -> Error {
 fn http_err(e: reqwest::Error) -> Error {
     Error::Chain(e.to_string())
 }
+
+/// Several independent chain sources that must agree. The tip is the
+/// lowest any of them reports, and a block's `nBits` is only reported
+/// when every source returns the same block hash and the same `nBits`
+/// for that height, so one wrong or compromised explorer can stall a
+/// resolution but can't change its outcome.
+#[derive(Debug, Clone)]
+pub struct Quorum {
+    sources: Vec<Chain>,
+}
+
+impl Quorum {
+    /// Agreement of all of `sources` (at least one).
+    pub fn new(sources: Vec<Chain>) -> Result<Self, Error> {
+        if sources.is_empty() {
+            return Err(chain_err("no chain sources".into()));
+        }
+        Ok(Self { sources })
+    }
+
+    /// The sources.
+    pub fn sources(&self) -> &[Chain] {
+        &self.sources
+    }
+
+    /// The most confirmations any source requires.
+    pub fn confirmations(&self) -> u32 {
+        self.sources
+            .iter()
+            .map(Chain::confirmations)
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Fail unless every source is on `network`.
+    pub async fn check_network(&self, network: &Network) -> Result<(), Error> {
+        for s in &self.sources {
+            s.check_network(network).await?;
+        }
+        Ok(())
+    }
+
+    /// The lowest tip any source reports.
+    pub async fn tip_height(&self) -> Result<u32, Error> {
+        let mut tip = u32::MAX;
+        for s in &self.sources {
+            tip = tip.min(s.tip_height().await?);
+        }
+        Ok(tip)
+    }
+}
+
+impl DifficultySource for Quorum {
+    async fn bits_at(&self, height: u32) -> Result<u32, Error> {
+        let tip = self.tip_height().await?;
+        if tip.saturating_add(1) < height.saturating_add(self.confirmations()) {
+            return Err(Error::BlockNotAvailable(height));
+        }
+        let mut agreed: Option<(String, u32)> = None;
+        for s in &self.sources {
+            let hash = s.block_hash(height).await?;
+            let bits = s.bits_of(&hash).await?;
+            match &agreed {
+                None => agreed = Some((hash, bits)),
+                Some(a) if a == &(hash.clone(), bits) => {}
+                Some((h, b)) => {
+                    return Err(chain_err(format!(
+                        "sources disagree at {height}: {h} / {b:08x} vs {hash} / {bits:08x}"
+                    )))
+                }
+            }
+        }
+        Ok(agreed.expect("at least one source").1)
+    }
+}

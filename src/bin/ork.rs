@@ -17,7 +17,7 @@ use std::time::Duration;
 use ork::cdk_common::bitcoin::secp256k1::{Keypair, SecretKey};
 use ork::cdk_common::nuts::CurrencyUnit;
 use ork::cdk_common::SECP256K1;
-use ork::chain::{Chain, Network, RpcAuth};
+use ork::chain::{Chain, Network, Quorum, RpcAuth};
 use ork::difficulty::{DifficultyEvent, Span, BLOCKS_PER_EPOCH};
 use ork::http_mint::HttpMint;
 use ork::nostr::server::{Config as ServerConfig, Server};
@@ -75,8 +75,10 @@ fn default_republish_secs() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChainConfig {
-    /// Esplora base URL, e.g. `http://127.0.0.1:3497/api`.
-    esplora: Option<String>,
+    /// Esplora (or mempool-style) API base URL(s). With several, every one
+    /// must agree on each settling block.
+    #[serde(default, deserialize_with = "one_or_many")]
+    esplora: Vec<String>,
     /// Or a node's JSON-RPC URL.
     rpc_url: Option<String>,
     rpc_user: Option<String>,
@@ -88,6 +90,19 @@ struct ChainConfig {
 
 fn default_confirmations() -> u32 {
     6
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,21 +181,31 @@ fn load_config(path: &Path) -> Result<Config, BoxError> {
     Ok(config)
 }
 
-fn chain(config: &ChainConfig) -> Result<Chain, BoxError> {
-    let chain = match (&config.esplora, &config.rpc_url) {
-        (Some(base), None) => Chain::esplora(base.clone()),
-        (None, Some(url)) => {
-            let auth = match (&config.rpc_cookie, &config.rpc_user, &config.rpc_password) {
-                (Some(c), None, None) => RpcAuth::Cookie(c.clone()),
-                (None, Some(u), Some(p)) => RpcAuth::UserPass(u.clone(), p.clone()),
-                (None, None, None) => RpcAuth::None,
-                _ => return Err("set rpc_cookie, or rpc_user and rpc_password".into()),
-            };
-            Chain::core_rpc(url.clone(), auth)
-        }
-        _ => return Err("[chain] needs exactly one of esplora or rpc_url".into()),
-    };
-    Ok(chain.with_confirmations(config.confirmations))
+/// Every configured source; they must all agree.
+fn chain(config: &ChainConfig) -> Result<Quorum, BoxError> {
+    let mut sources: Vec<Chain> = config
+        .esplora
+        .iter()
+        .map(|b| Chain::esplora(b.clone()))
+        .collect();
+    if let Some(url) = &config.rpc_url {
+        let auth = match (&config.rpc_cookie, &config.rpc_user, &config.rpc_password) {
+            (Some(c), None, None) => RpcAuth::Cookie(c.clone()),
+            (None, Some(u), Some(p)) => RpcAuth::UserPass(u.clone(), p.clone()),
+            (None, None, None) => RpcAuth::None,
+            _ => return Err("set rpc_cookie, or rpc_user and rpc_password".into()),
+        };
+        sources.push(Chain::core_rpc(url.clone(), auth));
+    }
+    if sources.is_empty() {
+        return Err("[chain] needs esplora and/or rpc_url".into());
+    }
+    Ok(Quorum::new(
+        sources
+            .into_iter()
+            .map(|c| c.with_confirmations(config.confirmations))
+            .collect(),
+    )?)
 }
 
 fn file(config: &Config, name: &str) -> PathBuf {
@@ -397,7 +422,7 @@ async fn run(path: &Path) -> Result<(), BoxError> {
 async fn step(
     server: &Srv,
     config: &Config,
-    chain: &Chain,
+    chain: &Quorum,
     scheme: &BucketScheme,
     stored: &mut BTreeMap<String, Stored>,
 ) -> Result<(), BoxError> {

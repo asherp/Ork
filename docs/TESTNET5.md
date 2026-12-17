@@ -29,7 +29,33 @@ matters to Ork:
 
 Released Bitcoin Core doesn't support testnet 5 yet; a patch for the 32.x
 branch exists. The `bitcoin-kernel/testnet5` node (JavaScript) syncs it and
-serves an Esplora-compatible API. Either works as the chain source.
+serves an Esplora-compatible API.
+
+### Chain source without a node
+
+The oracle needs only block headers: the tip height and the `nBits` of
+each epoch's first block. It doesn't need a node:
+
+- **Public explorers.** Mempool-style explorers serve an
+  Esplora-compatible API, which `[chain] esplora` reads. The community
+  list (awesome-testnet5) names testnet5.info and rbitcoin.space with
+  APIs, and testnet5.com; mempool.space doesn't support testnet 5 yet.
+  List two or more: `ork` only settles a block when every source agrees on
+  its hash and `nBits` (`ork::chain::Quorum`), so a wrong or compromised
+  explorer can delay a resolution but not change it. Anyone can check an
+  attestation against any explorer afterwards.
+- **A compact-filter light client** (BIP-157/158, e.g. the `bip157` /
+  Kyoto crate, as used by rose's `server = "kyoto"`). This would be the
+  trust-minimised option: it syncs and checks the header chain itself from
+  P2P peers. Today it can't follow testnet 5: `bip157` 0.6 builds on
+  rust-bitcoin 0.32, whose `Network` has no testnet 5 (support was added
+  upstream after 0.32), and its DNS seed table covers mainnet, testnet 3,
+  testnet 4 and signet only. A testnet 5 DNS seed
+  (`seed.testnet5.achownodes.org`) exists, and peers must serve filters
+  (patched Core with `-blockfilterindex=1 -peerblockfilters=1`). Once
+  `bip157` supports testnet 5 it can sit behind the same
+  `DifficultySource` trait. Ork only needs headers, so even a headers-only
+  P2P sync would do.
 
 ## What runs
 
@@ -117,9 +143,9 @@ These are deliberately config, not code:
    `testnut.cashu.space` (no setup; its uptime and resets are out of our
    control). Running our own CDK mint with the fake-wallet backend stays
    an option; switching is a config change and a fresh `pool.json`.
-2. **Chain source.** Our own testnet 5 node (Bitcoin Core with the
-   testnet 5 patch, or the bitcoin-kernel node's Esplora API) or a public
-   Esplora if one appears.
+2. **Chain source.** Two or more public testnet 5 explorers in agreement
+   (no infrastructure), or our own node (Bitcoin Core with the testnet 5
+   patch, or the bitcoin-kernel node's Esplora API), or both.
 3. **Host.** Any always-on machine; nothing inbound is needed.
 4. **Relays.** The example lists three large public relays.
 5. **Bucket edges.** Fixed at `ork init` for the life of the data
