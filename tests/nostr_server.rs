@@ -269,7 +269,7 @@ async fn requests_are_checked() {
     assert!(s.raw(&info, 0).await.is_none());
     let r = s.raw(&info, 8).await.expect("answered");
     let v: serde_json::Value = r.into_result().unwrap();
-    assert_eq!(v["pubkey"], s.oracle.to_hex());
+    assert_eq!(v["pubkey"], on::mint_pubkey(&s.oracle));
 
     // Not addressed to the oracle, or expired: dropped without a reply.
     let me = Keys::generate();

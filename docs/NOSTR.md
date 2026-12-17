@@ -455,6 +455,12 @@ Unchanged from DESIGN.md section 5, but now without a server:
   over Nostr, without forking CDK. The `ork/v1/*` methods are extra calls
   on top.
 - The connection string is the `nostr:nprofile…` from the announcement.
+  CDK stores a mint as a URL, so a CDK wallet keeps it as
+  `nostr://nprofile1…`; the connector accepts both.
+- Lightning-address and BIP-353 lookups (for melting to a payee) aren't
+  mint calls, so the connector makes them over HTTPS/DNS as CDK's HTTP
+  client does. NUT-17 WebSocket subscriptions aren't offered over Nostr;
+  CDK wallets poll instead.
 - Bucket tokens are normal proofs, so NIP-60 wallets store and send them;
   they just won't value them (inactive keysets, DESIGN.md section 4).
 
@@ -486,8 +492,19 @@ retry cache, limits; `tests/rpc.rs`), the request/response/info events in
 `src/nostr.rs`, and `ork::nostr::server` behind the `nostr-server` feature
 (`src/nostr/server.rs`): it answers requests, publishes the catalog, and
 posts attestations on resolution. `tests/nostr_server.rs` already runs
-split → swap → resolve → redeem through an in-process relay, so step 5 is
-mostly the client side (`NostrConnector`).
+split → swap → resolve → redeem through an in-process relay. Step 5 is in:
+`ork::nostr::client::NostrConnector` (`nostr-client` feature,
+`src/nostr/client.rs`) sends every method above from a fresh key per
+attempt, retries the identical request on timeout and on "payout
+pending", and reads markets, keysets, attestations and the attestation key
+from published events. With the `cdk-wallet` feature it implements CDK's
+`MintConnector` (`src/nostr/wallet.rs`), mapping each NUT call, including
+mint and melt for mints that offer them, to the method named after its
+HTTP path; a CDK wallet stores the oracle as `nostr://nprofile1…`.
+`tests/nostr_client.rs` runs the lifecycle through the connector and has an
+unmodified CDK `Wallet` receive outcome claims over Nostr. The oracle's
+NUT-06 `pubkey` is now its identity as a 33-byte key (`02` + x-only) so CDK
+can parse `v1/info`.
 
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.
