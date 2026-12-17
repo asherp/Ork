@@ -113,9 +113,10 @@ directory: keys and state are per network.
 
 These are deliberately config, not code:
 
-1. **Collateral mint.** A public test mint such as `testnut.cashu.space`
-   (no setup, but someone else's uptime and resets), or our own CDK mint
-   with the fake-wallet backend (more control, more to run).
+1. **Collateral mint.** Decided: the public test mint
+   `testnut.cashu.space` (no setup; its uptime and resets are out of our
+   control). Running our own CDK mint with the fake-wallet backend stays
+   an option; switching is a config change and a fresh `pool.json`.
 2. **Chain source.** Our own testnet 5 node (Bitcoin Core with the
    testnet 5 patch, or the bitcoin-kernel node's Esplora API) or a public
    Esplora if one appears.

@@ -33,6 +33,6 @@ esplora = "http://127.0.0.1:3497"
 confirmations = 6
 
 [collateral]
-# CHOOSE: a Cashu test mint (fake Lightning, free ecash).
+# Public Cashu test mint (fake Lightning, free ecash); chosen by Asher.
 mint = "https://testnut.cashu.space"
 unit = "sat"
