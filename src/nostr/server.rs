@@ -280,13 +280,34 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
     /// Settle market `id` from `evidence`, sign the attestation, post it as
     /// a kind 1 note in the oracle's feed, and republish the market's
     /// keysets as retired. Returns the attestation and the note.
+    ///
+    /// If posting fails, the market is still resolved (redemption is open);
+    /// call [`Self::post_attestation`] to try the note again.
     pub async fn resolve_with(
         &self,
         id: &str,
         evidence: E::Evidence,
     ) -> Result<(Attestation<E>, NostrEvent), Error> {
-        let mut oracle = self.oracle.write().await;
-        let att = oracle.resolve_with(id, evidence).map_err(Error::Oracle)?;
+        let att = self
+            .oracle
+            .write()
+            .await
+            .resolve_with(id, evidence)
+            .map_err(Error::Oracle)?;
+        let note = self.post_attestation(id).await?;
+        Ok((att, note))
+    }
+
+    /// Post the attestation note for resolved market `id` and republish
+    /// its keysets as retired. Safe to repeat; relays drop an identical
+    /// note, but a fresh signature makes a new one, so callers should
+    /// remember which notes went out.
+    pub async fn post_attestation(&self, id: &str) -> Result<NostrEvent, Error> {
+        let oracle = self.oracle.read().await;
+        let att = oracle
+            .resolution(id)
+            .cloned()
+            .ok_or_else(|| Error::Oracle(crate::Error::NotResolved(id.into())))?;
         let market_event = match self.market_event(id) {
             Some(e) => e,
             None => {
@@ -303,6 +324,10 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
                     None,
                 )?;
                 self.send(&m).await?;
+                self.market_events
+                    .lock()
+                    .expect("market events")
+                    .insert(id.to_string(), m.id);
                 m.id
             }
         };
@@ -313,7 +338,21 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
                 self.send(&super::keyset(&self.identity, &ks)?).await?;
             }
         }
-        Ok((att, note))
+        Ok(note)
+    }
+
+    /// Offer new markets while running: create their keysets, update
+    /// `v1/info`, and republish the catalog. Markets already offered with
+    /// the same terms are skipped.
+    pub async fn add_markets(&self, events: impl IntoIterator<Item = E>) -> Result<(), Error> {
+        {
+            let mut oracle = self.oracle.write().await;
+            for event in events {
+                oracle.add_event(event).await.map_err(Error::Oracle)?;
+            }
+            self.rpc.set_info(self.rpc_info(&oracle));
+        }
+        self.publish().await
     }
 
     /// Id of the market event last published for `id`.

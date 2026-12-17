@@ -286,7 +286,7 @@ struct Cache {
 /// The dispatcher: routes requests to an [`OracleMint`] and its collateral
 /// [`Pool`], caching results so retries are idempotent.
 pub struct Rpc {
-    info: Value,
+    info: std::sync::RwLock<Value>,
     limits: Limits,
     cache: Mutex<Cache>,
 }
@@ -295,10 +295,15 @@ impl Rpc {
     /// A dispatcher answering `v1/info` with `info` (see [`mint_info`]).
     pub fn new(info: Value, limits: Limits) -> Self {
         Self {
-            info,
+            info: std::sync::RwLock::new(info),
             limits,
             cache: Mutex::new(Cache::default()),
         }
+    }
+
+    /// Replace the `v1/info` answer, e.g. after markets were added.
+    pub fn set_info(&self, info: Value) {
+        *self.info.write().expect("info lock") = info;
     }
 
     /// The limits in force.
@@ -376,7 +381,7 @@ impl Rpc {
     ) -> Response {
         let m = req.method.as_str();
         let result: Result<Value, ErrorResponse> = match m {
-            "v1/info" => Ok(self.info.clone()),
+            "v1/info" => Ok(self.info.read().expect("info lock").clone()),
             "v1/keys" => Ok(to_value(&KeysResponse {
                 keysets: oracle.active_keysets(),
             })),

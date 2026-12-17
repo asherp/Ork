@@ -489,6 +489,12 @@ posts attestations on resolution. `tests/nostr_server.rs` already runs
 split → swap → resolve → redeem through an in-process relay, so step 5 is
 mostly the client side (`NostrConnector`).
 
+Step 7 has started: the `ork` binary (`cli` feature) has `ork init`,
+`ork keys` and `ork run`, which serves an oracle on difficulty markets
+with a live chain source and an HTTP collateral mint, and persists across
+restarts (docs/TESTNET5.md). The user-side commands (`ork markets`,
+`ork split`, `ork redeem`) come with the wallet connector.
+
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.
 

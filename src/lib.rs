@@ -3,9 +3,13 @@
 
 pub mod attestation;
 pub mod buckets;
+#[cfg(feature = "chain")]
+pub mod chain;
 pub mod collateral;
 pub mod difficulty;
 pub mod event;
+#[cfg(feature = "http-mint")]
+pub mod http_mint;
 #[cfg(feature = "nostr")]
 pub mod nostr;
 pub mod oracle;
@@ -108,6 +112,9 @@ pub enum Error {
     /// mint hasn't completed; finish it with [`Pool::retry`].
     #[error("payout {0} is pending at the collateral mint; retry it")]
     PayoutPending(u64),
+    /// The chain data source failed or is on another network.
+    #[error("chain: {0}")]
+    Chain(String),
     /// Attestation signature did not verify.
     #[error("attestation signature is invalid")]
     BadAttestation,

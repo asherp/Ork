@@ -1,0 +1,38 @@
+# Ork demo oracle on Bitcoin testnet 5 (BIP95), collateral in test ecash.
+# See docs/TESTNET5.md. Values marked CHOOSE are placeholders to decide.
+
+network = "testnet5"
+# Keys, the mint database, the collateral pool and attestations. Relative
+# to this file. Back it up: it holds the oracle's keys and its ecash.
+data_dir = "ork-testnet5"
+name = "Ork (testnet 5 demo)"
+about = "Demo Ork oracle-mint: difficulty markets on Bitcoin testnet 5 epochs, backed by test ecash. Not real money."
+
+# CHOOSE: relays the oracle reads and writes.
+relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+
+# Markets on the next N epochs are open at any time.
+epochs_ahead = 3
+redemption_fee_ppk = 0
+min_pow = 0
+poll_secs = 60
+
+# Bucket edges in log basis points (ln(D(n) / D(n-1)) * 10000), fixed at
+# `ork init`. A retarget is capped at x4 either way (about +/-13863 bps).
+# These are wide because testnet 5 hashrate swings: 6 buckets,
+# below -20%, -20..-5%, -5..0%, 0..+5%, +5..+20%, above +20% (roughly).
+edges_bps = [-2000, -500, 0, 500, 2000]
+
+[chain]
+# CHOOSE one source that follows testnet 5:
+# an Esplora-compatible API (e.g. a bitcoin-kernel testnet5 node) ...
+esplora = "http://127.0.0.1:3497"
+# ... or a node's JSON-RPC (testnet 5 RPC port is 18352):
+# rpc_url = "http://127.0.0.1:18352"
+# rpc_cookie = "/home/ork/.bitcoin/testnet5/.cookie"
+confirmations = 6
+
+[collateral]
+# CHOOSE: a Cashu test mint (fake Lightning, free ecash).
+mint = "https://testnut.cashu.space"
+unit = "sat"
