@@ -1840,6 +1840,7 @@ name = "ork"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "bip39",
  "cdk",
  "cdk-common",
  "cdk-signatory",
@@ -1853,6 +1854,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

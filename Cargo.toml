@@ -27,6 +27,8 @@ tokio = { version = "1", optional = true, features = ["sync", "time", "rt", "mac
 tracing = { version = "0.1", optional = true }
 cdk = { version = "0.18.7", optional = true, default-features = false, features = ["wallet", "bip353"] }
 async-trait = { version = "0.1", optional = true }
+bip39 = { version = "2", optional = true, features = ["rand"] }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -50,3 +52,20 @@ nostr-client = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]
 # (no protoc needed). `bip353` is on so the trait has the same shape
 # whichever other crate in the build enables it.
 cdk-wallet = ["nostr-client", "dep:cdk", "dep:async-trait"]
+# `orkd`, the background wallet daemon (docs/WALLETD.md): a multi-mint
+# CDK wallet over SQLite, reaching mints over HTTP or Nostr, with a local
+# control socket and room for services such as the oracle. Unix only.
+walletd = [
+  "cdk-wallet",
+  "cdk-sqlite/wallet",
+  "dep:bip39",
+  "dep:tracing-subscriber",
+  "tokio/net",
+  "tokio/io-util",
+  "tokio/signal",
+  "tokio/rt-multi-thread",
+]
+
+[[bin]]
+name = "orkd"
+required-features = ["walletd"]

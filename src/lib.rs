@@ -10,6 +10,8 @@ pub mod event;
 pub mod nostr;
 pub mod oracle;
 pub mod rpc;
+#[cfg(all(feature = "walletd", unix))]
+pub mod walletd;
 
 pub use attestation::Attestation;
 pub use buckets::BucketScheme;
