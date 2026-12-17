@@ -6,6 +6,14 @@ ecash** as collateral, and is reachable **only over Nostr**. Moving it to
 mainnet is a config change (`network`, chain source, collateral mint);
 nothing in the code is testnet-specific.
 
+> **Trust disclaimer for this demo.** The testnet 5 oracle reads the chain
+> from two public block explorers (testnet5.info and rbitcoin.space) and
+> settles only when both agree. It trusts them to report the real testnet 5
+> chain; it doesn't verify proof of work itself. That's acceptable for
+> test coins. A mainnet oracle would follow the live network itself, with
+> its own node or a light client, and anyone can re-check every
+> attestation against the chain.
+
 ## Testnet 5 in brief
 
 Testnet 5 is defined in BIP95 and was first mined in November 2026 (genesis
@@ -143,9 +151,9 @@ These are deliberately config, not code:
    `testnut.cashu.space` (no setup; its uptime and resets are out of our
    control). Running our own CDK mint with the fake-wallet backend stays
    an option; switching is a config change and a fresh `pool.json`.
-2. **Chain source.** Two or more public testnet 5 explorers in agreement
-   (no infrastructure), or our own node (Bitcoin Core with the testnet 5
-   patch, or the bitcoin-kernel node's Esplora API), or both.
+2. **Chain source.** Decided for the demo: the public explorers
+   testnet5.info and rbitcoin.space, which must agree, with the disclaimer
+   above. Mainnet would use its own node or a light client.
 3. **Host.** Any always-on machine; nothing inbound is needed.
 4. **Relays.** The example lists three large public relays.
 5. **Bucket edges.** Fixed at `ork init` for the life of the data
