@@ -106,6 +106,27 @@ cargo publish --dry-run
 cargo publish
 ```
 
+## Compared with bitCaster
+
+[bitCaster](https://github.com/joemphilips/bitCaster) is another Cashu-based oracle system: a prediction-market platform whose mint, a fork of CDK, issues conditional tokens under its proposed [NUT-CTF](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/README.md) specs ([cashubtc/nuts#337](https://github.com/cashubtc/nuts/pull/337)). The two projects share a lot (CDK, one keyset per outcome, complete sets backed by collateral, Nostr for oracle events) but split the roles differently. This table compares ork's design with bitCaster's docs as of commit [`0db8f03`](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/) (December 2026). bitCaster is a running beta with an app and an order book; ork is an early scaffold.
+
+| | ork | bitCaster |
+|---|---|---|
+| Who signs results | The oracle-mint itself, with an attestation key named on its Nostr profile. | The market's creator, with their Nostr key ([architecture](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/getting-started/architectural-overview.mdx)). Anyone can create a market and be its oracle. |
+| Who issues and settles tokens | The same oracle-mint. | A separate NUT-CTF mint, which checks the oracle's signature and records the result ([resolution](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/technical/reference/resolution.md)). In the beta there is one mint, run by bitCaster ([architecture](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/getting-started/architectural-overview.mdx)). |
+| What it takes to run an oracle | A Nostr key and relays. No server, no Lightning node; HTTP and Tor are optional ([NOSTR.md](docs/NOSTR.md)). | A Nostr key, and a mint willing to register the market, which can charge a registration fee ([creating markets](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/core-concepts/creating-markets.md)). |
+| Collateral | Ecash from other Cashu mints the oracle chooses (a sat mint, hashu), held in a pool. The oracle takes no sats directly. | Sats held by the mint, deposited over Lightning or as that mint's ecash ([payments](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/technical/reference/payments.md)). |
+| Who you trust with funds | The oracle-mint, and the collateral mint behind its pool. | The mint operator, for reserves and withdrawals; the oracle only for the result. |
+| Signature scheme | BIP-340 Schnorr attestation carrying the terms, the evidence and the outcome. For events like difficulty, anyone can re-run `settle` on the evidence. | DLC oracle announcements and attestations (Nostr kinds 88 and 89), with pre-committed nonces: signing two outcomes reveals the oracle's key ([resolution](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/core-concepts/resolution.md)). |
+| If the oracle never reports | Not specified yet. | No automatic refund; the mint operator may refund under its own policy ([resolution](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/core-concepts/resolution.md)). |
+| Outcomes | Categorical events, and numeric events split into fixed buckets. | Yes/No and categorical up to eight outcomes; numeric HI/LO payouts are specified but not yet tradable ([numeric markets](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/technical/architecture/numeric-markets.md)). |
+| Trading | None. Claims move peer to peer or on independent venues. | A central limit order book run by a matching engine, which is closed source; its API spec is public ([architecture](https://github.com/joemphilips/bitCaster/blob/0db8f03999c80e7a33123b9a65202fd2a2ab0825/bitCaster-doc/src/content/docs/user-guide/getting-started/architectural-overview.mdx)). |
+| Transport | Nostr first (NIP-47-style encrypted requests); optional HTTP. | HTTP for the mint and the engine; Nostr for identity, oracle events and NWC. |
+| Spec | Standard NUTs only; no new NUT proposed. | New NUTs proposed: NUT-CTF, NUT-CTF-split-merge, NUT-CTF-numeric, NUT-CTF-settle. |
+| License | MIT or Apache-2.0 | Apache-2.0 |
+
+In short: bitCaster lets anyone be an oracle but settles through a mint that holds the bitcoin, which for now is bitCaster's own. Ork makes the oracle and the mint one party that holds only other mints' ecash and runs over Nostr, so anyone with a key can run a complete oracle without operating a Lightning node or a public server. The cost is that each ork oracle is trusted both for its results and for its pool, while bitCaster keeps those trusts separate.
+
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
