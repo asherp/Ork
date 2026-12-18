@@ -85,8 +85,15 @@ async fn setup(min_pow: u8) -> Setup {
 impl Setup {
     /// One request over the relay, from a fresh key; waits for the reply.
     async fn raw(&self, req: &Request, pow: u8) -> Option<Response> {
-        let me = Keys::generate();
-        let event = on::request(&me, &self.oracle, req, 60, pow).unwrap();
+        // Without asked-for work, re-sign until the id has no accidental
+        // 8 bits of work (1 in 256 random ids do), so "no work" is real.
+        let (me, event) = loop {
+            let me = Keys::generate();
+            let event = on::request(&me, &self.oracle, req, 60, pow).unwrap();
+            if pow > 0 || !event.check_pow(8) {
+                break (me, event);
+            }
+        };
         let mut notes = self.client.notifications();
         self.client
             .subscribe(
@@ -269,7 +276,10 @@ async fn requests_are_checked() {
     assert!(s.raw(&info, 0).await.is_none());
     let r = s.raw(&info, 8).await.expect("answered");
     let v: serde_json::Value = r.into_result().unwrap();
-    assert_eq!(v["pubkey"], on::mint_pubkey(&s.oracle));
+    // NUT-06 pubkey: the mint key, a separate key from the Nostr identity.
+    let mint_key = s.server.oracle().read().await.mint_pubkey().to_hex();
+    assert_eq!(v["pubkey"], mint_key);
+    assert!(!mint_key.contains(&s.oracle.to_hex()));
 
     // Not addressed to the oracle, or expired: dropped without a reply.
     let me = Keys::generate();

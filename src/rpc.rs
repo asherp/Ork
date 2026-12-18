@@ -500,8 +500,8 @@ impl Rpc {
 /// A NUT-06 info object for `v1/info` and the NIP-87 announcement, with an
 /// `ork` section: methods, redemption fee, markets and collateral pool.
 ///
-/// `pubkey` is the oracle's long-lived public key (its Nostr identity when
-/// served over Nostr), not the attestation key, which rotates.
+/// `pubkey` is the mint's own key ([`OracleMint::mint_pubkey`], compressed
+/// hex): not the Nostr identity key and not the attestation key.
 pub fn mint_info<E: Event, C: CollateralMint>(
     name: &str,
     description: &str,

@@ -209,14 +209,6 @@ pub struct Endpoints {
     pub urls: Vec<String>,
 }
 
-/// The identity key as a NUT-06 `pubkey`: compressed SEC1 hex with an
-/// even y (`02` + the x-only key), which is the point a Nostr key names.
-/// CDK wallets parse NUT-06 pubkeys as 33-byte keys, so the bare x-only
-/// hex would make `v1/info` unreadable to them.
-pub fn mint_pubkey(identity: &PublicKey) -> String {
-    format!("02{}", identity.to_hex())
-}
-
 /// `nostr:nprofile1…` for the identity and its relays.
 pub fn nostr_uri(identity: &PublicKey, relays: &[RelayUrl]) -> Result<String, Error> {
     let profile = Nip19Profile::new(*identity, relays.iter().cloned());
