@@ -1,202 +1,173 @@
-# ork design
+# Ork design: one-epoch level markets
 
-Status: draft for review. This note records design decisions from the
-2026-12-11 discussion.
+Dec 13, 2026 · Draft for review, tracked in [PR 10](https://github.com/asherp/ork/pull/10)
+
+## Summary
+
+Ork is a general-purpose oracle-mint built on Cashu; Bitcoin difficulty is its first example. This revision (2026-12-13) changes how markets are defined:
+
+- **Markets are closed predicate terms** in a small fixed language (comparisons, and/or/not). Epochs, heights and thresholds are bound when the market is created. Keysets are derived from a hash of the term.
+- **One-epoch level markets** replace multi-epoch log-change spans. Market n predicts the level D(n), resolves when epoch n starts, and is backed by epoch-n hashu.
+- **Token units are `T` and `F`.**
+- **At most one keyset is active per collateral pool:** none before the first resolution, then the latest winning keyset. Everything else is traded by keyset id, and the mint rejects swaps that mix keysets.
+- Spreads, change bets and longer horizons are left to secondary markets built from level tokens.
+
+**The reviewed decisions are recorded below.** Remaining implementation and policy choices are distinguished in section 9.
 
 ## 0. Scope: a general-purpose oracle
 
-ork is a general-purpose oracle-mint built on Cashu. It runs markets on
-any event with a fixed set of mutually exclusive outcomes. Bitcoin
-difficulty is the first, simplest example, not the point of the crate.
+Ork runs markets on any event with a fixed set of mutually exclusive outcomes. Bitcoin difficulty is the first, simplest example, not the point of the crate.
 
-The crate is split into an event-agnostic core and examples:
+- **Core:** the `Event` trait (id, outcomes, canonical terms, deterministic settle rule), complete-set issuance with one keyset per (event, outcome), signed attestations over (terms, evidence, outcome), and redemption.
+- **Transport-agnostic:** the core has no network code. Requests, evidence and attestations are plain data carried over Nostr, HTTP or anything else.
+- **Examples:** `Categorical` (outcome declared by the oracle) and difficulty (settled from block headers).
 
-- **Core** (`event`, `oracle`, `attestation`, `buckets`): the `Event`
-  trait (id, outcome count, canonical terms, deterministic `settle` rule),
-  complete-set issuance with one keyset per (event, outcome), signed
-  attestations over `(terms, evidence, outcome)`, and redemption. The
-  `Feed` trait fetches evidence; `resolve_with` takes it directly.
-- **Transport-agnostic.** The core has no network code. Requests,
-  evidence and attestations are plain serde data, so they can be carried
-  over HTTP, Nostr or anything else.
-- **Examples**: `Categorical` (named outcomes, declared by the oracle) and
-  `difficulty::DifficultyEvent` (settled from block headers).
+Section 1 applies to every event. Sections 2 and 3 describe the difficulty example. Sections 4 to 8 apply to every event. Section 7 (hashu) applies to events that resolve on a difficulty epoch boundary.
 
-Sections 1 and 2 describe the difficulty example. Sections 3 to 7 apply
-to every event; where they mention spans, buckets or epochs, read
-"event" and "outcome" for other kinds of event. Section 6 (hashu) is
-specific to events that resolve on a difficulty epoch boundary.
+## 1. Markets are closed predicate terms
 
-## 1. Outcome (difficulty example)
+Every outcome of every market is a **predicate**: a boolean expression over observed values. A market is a list of such predicates, and a token of an outcome pays if and only if its predicate is true once the values are known.
 
-A market is named by the epoch whose difficulty it predicts. Epoch `n` is
-blocks `n * 2016 .. (n + 1) * 2016 - 1`, and its difficulty `D(n)` is set
-by its first block, `n * 2016`. So the market on epoch `n` resolves when
-epoch `n` starts. In epoch 485, the next market is "486": it resolves at
-block `486 * 2016`.
+**Closed terms.** Think of an outcome as λ obs. P(obs). Everything other than the observed values is bound when the market is created: epoch numbers, block heights and thresholds are constants in the term, never free variables filled in later. The term alone says exactly what is observed and when, so anyone can check a resolution from the term and the evidence.
 
-A span market predicts epochs `start..=end` (a single epoch is a span of
-one) and covers the retargets that set each of them:
+**A small fixed language, not code.**
 
 ```
-r = ln(D(end) / D(start - 1))
-D(start - 1) = difficulty of block (start - 1) * 2016   (baseline: the epoch before the span)
-D(end)       = difficulty of block end * 2016           (the last predicted epoch; resolves here)
+term  := obs CMP const
+       | term "and" term | term "or" term | "not" term
+       | "true" | "false"
+obs   := an observation with constant arguments, e.g. D(486)
+CMP   := "<" | "<=" | ">" | ">=" | "=="
+const := an integer in the observation's canonical unit
 ```
 
-Spans start at epoch 1 or later, since epoch 0 has no baseline.
+- No variables, arithmetic, loops or user code. Every term terminates and every verifier gets the same answer from the same evidence.
+- Observations are defined per event type (difficulty gives D(n)). Each fixes how its value is read from evidence and its integer unit, so comparisons are exact.
+- Example: "difficulty of epoch 486 is above X and at most Y" is `D(486) > X and D(486) <= Y`.
 
-- Log changes add: a span's `r` is the sum of its epochs' `r`.
-- The retarget cap bounds each epoch's `r` to `±ln 4`, so a span of `k`
-  epochs is bounded by `±k ln 4`.
-- A span settles on its own summed `r`, never by combining per-epoch
-  bucket outcomes. Bucket outcomes don't compose: knowing each epoch fell
-  in "+1% to +5%" doesn't fix which bucket the span falls in.
-- Settlement is integer math on the headers' `nBits`, with each edge
-  precomputed as a fixed-point `exp(edge)` multiplier, so every verifier
-  gets the same bucket (as in PR 1).
+**Canonical form and keysets.**
 
-## 2. Thresholds (difficulty example)
+- Each term has one canonical byte encoding, fixed by the spec.
+- A keyset is derived from the oracle's seed, H(canonical term) and the collateral pool. The same term always yields the same keyset, so future markets' keys are known in advance and two listings of one term can't silently differ.
+- The readable term travels with the keyset in its Nostr event and the market definition. Cashu keyset info (NUT-02) has no free-form metadata field, so a generic wallet won't show it; an Ork client checks H(term) against the keyset before trusting the label.
+- The attestation signs the canonical terms, the evidence, and which term came out true.
 
-- Bucket edges are fixed, in **log basis points** (lbp): 100 lbp = 0.01 in
-  `ln` terms, about 1%. Example: `[-500, -100, 100, 500]`.
-- Edges are set once and apply to every market and every epoch, because a
-  log change means the same thing at any difficulty.
-- Optional: wider edges per horizon, since the spread of `r` grows roughly
-  with `sqrt(span length)`. Each span length maps to one edge set, fixed
-  in config.
-- A value exactly on an edge falls in the lower bucket.
-- UP/DOWN is the special case of one edge at 0; a flat retarget resolves
-  DOWN.
+**Partitions.** A market's outcomes must be a partition: for every possible value, exactly one term is true. For level markets this is checked mechanically (adjacent intervals, no gaps or overlaps, open-ended tails). The oracle refuses to list a market it can't show is a partition.
 
-## 3. Issuance and settlement
+## 2. One-epoch level markets (difficulty example)
 
-Complete-set issuance, as in PR 1:
+This replaces the earlier multi-epoch log-change span markets.
+
+**Epochs.** Epoch n is blocks n × 2016 to (n + 1) × 2016 − 1, and its difficulty D(n) is set by its first block. A market is named by the one epoch whose difficulty it predicts and resolves when that epoch starts. In epoch 485, the next market is "486", resolving at block 486 × 2016.
+
+**Levels, not changes.** A market's outcomes are intervals of D(n):
+
+```
+D(n) <= X1
+D(n) > X1 and D(n) <= X2
+...
+D(n) > Xk
+```
+
+Why levels:
+
+- **Any future epoch can be hedged directly.** A change market for epoch n + 5 is measured against D(n + 4), which nobody knows yet. A level market for n + 5 names its thresholds outright, so a miner locking in n + 5 today buys exactly that.
+- **Exact settlement.** D(n) > X is the same as "the target of block n × 2016 is below the target for X", an integer comparison on the header. No logarithms and no fixed-point rounding.
+- **No baseline epoch.** Every epoch can be a market.
+
+**Canonical atomic grid in Bitcoin target space.**
+
+- Use a fixed, universal binary/native target-space grid for atomic difficulty outcomes. The block header's compact `nBits` representation encodes a target as `M × 256^(E−3)` (with consensus validation rules); settlement compares integer targets.
+- Atomic outcome definitions must be stable across epochs and oracle mints so that equivalent predicates can be recognized. An oracle's signature, keyset and collateral pool still distinguish its liabilities.
+- The wallet, rather than the oracle, groups adjacent atomic outcomes into human-readable relative ranges or historical quantile bands (for example, using two years of difficulty changes). These bundles are views or multi-token orders, not newly minted pooled claims.
+- A bundle of adjacent outcomes does **not** automatically aggregate order-book liquidity. Secondary markets need multi-token orders or equivalent execution.
+- Exact atomic grid indexing, boundary conventions and practical outcome count require implementation tests.
+
+**Longer horizons and change bets are secondary.** Spreads, change bets and multi-epoch views are not listed by the oracle; traders build them from pairs of level tokens. This gives up the exact "log change over a span" payoff of the old span markets, which can't be rebuilt from per-epoch thresholds. In return the oracle lists one kind of market per epoch, and every one is directly hedgeable.
+
+## 3. Units: T and F
+
+Token units are the bare Cashu units **T** (true) and **F** (false). A token's unit says which way it pays on its keyset's predicate; its keyset says which predicate. Generic wallets see two short unit names instead of one currency per market.
+
+**Resolved mapping.** Each outcome in a mutually exclusive, exhaustive partition receives a `T` keyset for its own predicate. Exactly one outcome wins. In a binary market, `F(P)` is equivalent to `T(not P)`; `F` is optional shorthand for that complement, not a separate claim on each cell of a multi-outcome partition. A complete set contains one `T` claim for every outcome.
+
+## 4. Issuance and settlement
+
+Complete-set issuance:
 
 | Operation | When | In | Out |
-|-----------|------|----|-----|
-| `split` | before resolution | N units of collateral | N tokens of every bucket |
-| `merge` | before resolution | N tokens of every bucket | N units of collateral |
-| `resolve` | once block `end * 2016` is final | chain headers | signed attestation of `D(start - 1)`, `D(end)`, `r`, edges, winning bucket |
-| `redeem` | after resolution | N winning tokens | N units of collateral minus the fee |
+| --- | --- | --- | --- |
+| split | before resolution | N units of collateral | N tokens of every outcome |
+| merge | before resolution | N tokens of every outcome | N units of collateral |
+| resolve | once block n × 2016 is final | chain headers | signed attestation of the terms, evidence, D(n) and the true outcome |
+| redeem | after resolution | N winning tokens | N units of collateral minus Ork redemption fee and applicable collateral-mint fees |
 
-- Losing tokens are worth 0. All of the market's keysets retire at
-  resolution.
-- The oracle never takes a side: every outstanding complete set is backed
-  1:1 by collateral it holds.
-- One keyset per **(collateral pool, span, bucket)**, derived
-  deterministically from the oracle's seed, so future markets' keys are
-  known in advance. The collateral pool is part of the key (see section
-  5): a token minted against one collateral must not redeem against
-  another.
+- Losing tokens are worth 0.
+- Ork charges no additional fee on split or merge; any applicable collateral-mint fees are passed through. Ork charges its own fee only on redemption.
+- The oracle never takes a side: every outstanding complete set is backed 1:1 by collateral it holds.
+- One keyset per (collateral pool, term), derived deterministically. A token minted against one collateral can't redeem against another.
 
-## 4. Wallet compatibility
+## 5. Keysets: at most one active per collateral pool
 
-Follow hashu's pattern instead of PR 1's custom unit per keyset:
+- **Startup:** no keyset is active until a funded market resolves. The invariant is *at most one* active keyset per collateral pool, not exactly one at every instant.
+- **Resolution:** the winning outcome's keyset becomes active for its collateral pool; the previously active winner retires. Other outcomes remain inactive.
+- **Unresolved outcomes:** clients discover and trade them by keyset ID; a generic wallet may not display them correctly.
+- **Same-keyset swaps:** allowed even for inactive or retired keysets, subject to normal validity and spent-state checks. A swap must not mix keysets.
+- **Cross-keyset conversion:** prohibited in ordinary swaps; only the defined split, merge and redemption operations can move value between collateral and outcome keysets.
+- **Retired winners:** remain redeemable after retirement until the liability is discharged. Ork retains sufficient collateral (or the contractual rollover/conversion claim) to honor all outstanding winning tokens.
+- **Compatibility:** an Ork-aware wallet is required for full semantics. Generic Cashu wallets may assume cross-keyset migration to an active keyset and therefore fail.
 
-- **One fixed Cashu unit** for all bucket tokens. Generic wallets
-  understand one unit; PR 1's per-market units (`e486-488_b3`) would show
-  up as dozens of currencies.
-- **Bucket keysets are inactive.** Generic wallets only issue into and
-  display active keysets, so they hide bucket tokens rather than adding
-  them up as if they were money. Market-aware wallets know the keyset ids
-  and handle them directly.
-- **Swaps stay within one keyset.** The mint accepts a swap only when
-  every input and output is in the same keyset. Tokens can change hands
-  and be re-split freely, but never turn into another bucket or market.
-  This is hashu's rule for future-epoch keysets (`Epochs::swap_future` in
-  hashu-mint).
-- **The only cross-keyset operations** are the dedicated `split`, `merge`
-  and `redeem` endpoints, which check the complete-set and resolution
-  rules above.
+## 6. Collateral: other mints' tokens, no sats
 
-Which unit to use is open (see section 7).
+The oracle takes no sats directly (no Lightning, no on-chain). It accepts only Cashu tokens from mints it chooses, and pays out in tokens from the same mints.
 
-## 5. Collateral: other mints' tokens, no sats
+- **Deposit (split).** The user hands over tokens from an accepted mint. The oracle swaps them at that mint immediately, then blind-signs the complete set over the user's own outputs.
+- **Payout (merge, redeem).** The collateral mint's blind signatures on the user's outputs, relayed by the oracle, so deposits can never be linked to payouts. The collateral mint's fee comes out of the payout.
+- **Separate pools** per collateral mint, unit and (for hashu) epoch. Pools never mix.
+- **Counterparty risk.** The oracle inherits the risk of every mint it accepts, and this is visible per market.
+- **Crash safety.** Each deposit and payout spans two mints, so both steps are journaled: a crash between them neither loses collateral nor issues unbacked tokens.
 
-The oracle takes no sats directly (no Lightning, no on-chain). It accepts
-only cashu tokens from mints it chooses, and pays out in tokens from the
-same mints.
+## 7. Hashu as collateral
 
-- **Deposit (`split`).** The user hands over tokens from an accepted mint.
-  The oracle swaps them at the source mint immediately, so the user can't
-  double-spend them, then signs the complete set.
-- **Payout (`merge`, `redeem`).** The oracle swaps its holdings at the
-  source mint for fresh tokens and hands those over.
-- **Separate pools** per (collateral mint, unit, and for hashu, epoch).
-  Pools never mix, and each has its own bucket keysets.
-- **Counterparty risk.** The oracle inherits the risk of every mint it
-  accepts. If a collateral mint fails, that pool's tokens are unbacked.
-  This should be visible to users per market.
-- **Crash safety.** Each deposit and payout spans two mints (swap at the
-  source, sign or burn at the oracle). Both steps need saga-style
-  journaling so a crash between them neither loses collateral nor issues
-  unbacked tokens.
-- With no sats coming in, the oracle may not need an active "cash" keyset
-  of its own at all. See section 7.
+Hashu tokens (unit TiH, 2^40 hashes) are physically settled hashrate claims, not money: redeeming one directs that much work to the holder's pool. Hashu scopes keysets per epoch, and a voucher dated to epoch N is delivered while the network mines epoch N.
 
-## 6. Hashu as collateral
+**Timing.** Market n resolves at the first block of epoch n, so it is backed only by hashu dated to epoch n. A miner hedging epoch 486 buys the 486 market and is paid in epoch-486 hashu. The collateral becomes redeemable the moment the market resolves, and is delivered at exactly the difficulty that settled it.
 
-Hashu tokens (unit `TiH`, 2^40 hashes) are **physically settled hashrate
-claims, not money**: redeeming one directs that much work to the holder's
-pool. Hashu scopes keysets per epoch: a voucher dated to epoch `N` is
-delivered while the network mines epoch `N`. Future-epoch keysets are
-derived from the seed, stay inactive, and allow same-keyset swaps until
-their epoch starts.
+- Outcome tokens are **conditional forward hashrate**: "N TiH delivered during epoch n, if D(n) lands in this interval".
+- Hashu sells at most 52 epochs ahead, which caps how far out hashu-backed markets can be listed.
+- Unredeemed winners after epoch n ends are paid in whatever hashu converts expired vouchers into.
+- **Correlation.** A TiH's sat value falls as D(n) rises. With level markets the interval pins D(n), so each winning token's sat value is known to within its interval's width.
 
-**Timing.** Market `(start, end)` resolves at block `end * 2016`, the
-first block of epoch `end`, so it is backed only by hashu vouchers **dated
-to epoch `end`**. The market and its keyset share one number: a miner
-hedging epoch 486 buys the 486 market and is paid in epoch-486 hashu. The
-collateral becomes redeemable at the moment the market resolves, and is
-delivered at exactly the difficulty `D(end)` that settled it. Delivery and
-resolution line up by block height, not by wall clock. In code this is
-`Span::hashu_epoch()`.
+## 8. Transport, Nostr publication and implementation
 
-> Indexing (decided 2026-12-11): markets are labelled by the epoch whose
-> difficulty they predict, so market `n` is backed by hashu keyset `n`.
-> PR 1 had labelled them by the epoch before, which made the aligned hashu
-> epoch `end + 1`.
+**One transport-independent API.** Ork exposes the same operations, payload schemas and business rules over HTTP and Nostr. Nostr-only operation is a v1 requirement; HTTP is optional. Transport-specific envelopes may differ without changing the underlying operation semantics.
 
-Consequences:
+- **Public Nostr events:** oracle identity/capabilities, collateral mints, immutable canonical market definitions, predicates and keyset mappings, and signed settlement attestations with verification evidence.
+- **Discovery:** investigate/reuse NIP-87 for Cashu mint discovery. Publish Ork-specific market metadata as needed. NIP-69 may be useful for secondary-market orders, but is not a mint protocol.
+- **Private operations:** NIP-44-encrypted request/response events carry the same JSON operation payloads as HTTP (`split`, `merge`, `swap`, `redeem`, and state queries), plus an operation name and correlation/request ID. The exact Nostr event kinds and envelope remain to be specified.
+- **Recovery:** mint operations must be idempotent and crash-safe. Wallets can retry and query transaction state after relay delays, message loss or disconnection. The mint's durable state is authoritative, not relay delivery.
+- **No new NIP or NUT required for the first implementation.** Reuse established formats where suitable; a dedicated standard may be proposed later.
 
-- Bucket tokens are **conditional forward hashrate**: "N TiH delivered
-  during epoch `end`, if `r` lands in bucket b".
-- Before resolution, the oracle's collateral is future-epoch vouchers. It
-  holds them and pays them out with same-keyset swaps at the hashu mint,
-  which hashu already allows.
-- Hashu sells at most 52 epochs ahead (`MAX_EPOCHS_AHEAD`), which caps how
-  far out hashu-backed markets can be listed.
-- Unredeemed winners after epoch `end` ends: the collateral becomes
-  expired hashu vouchers, which hashu converts 1:1 into a later epoch (or
-  into its expired-epoch pool, if configured). The oracle should redeem
-  late winners in whatever hashu then gives it.
-- **Correlation.** A TiH's expected sat value is about
-  `(subsidy + fees) / (D * 2^32)` per hash, so a voucher mined at `D(end)`
-  is worth roughly `e^(-r)` times one mined at `D(start - 1)`. The payout's sat
-  value falls when difficulty rises. Anyone pricing these tokens in sats
-  has to account for that; for a holder who wants hashrate, the payout is
-  exactly what they need, and miners hedging difficulty get a payout that
-  moves with their costs.
+**Code changes:**
 
-## 7. Open questions
+- Difficulty example: implement one-epoch atomic target-space level markets with exact integer settlement.
+- New term module: canonical encoding, hashing, evaluation and partition checking.
+- Derive outcome keysets from canonical terms and collateral pools; `T` for every partition outcome, optional `F` complement for binary markets.
+- Allow zero active keysets at startup, rotate winners on resolution, preserve redemption of retired winners, and permit same-keyset swaps regardless of active status.
+- Add a shared API layer with HTTP and Nostr adapters, public market/settlement events, encrypted private requests, idempotency and recovery.
+- Wallet: display predicates and compose adjacent atomic outcomes into ranges and quantile-based views.
 
-1. **Bucket token unit.** One fixed unit for all bucket tokens, but which?
-   Reuse the collateral's unit (`TiH` for hashu pools), or a new oracle
-   unit? Reusing `TiH` displays nicely but may confuse a wallet that sees
-   inactive TiH keysets from two different mints.
-2. **Active keyset.** If the oracle takes no sats, does it need an active
-   keyset at all? Some wallets may refuse a mint with none.
-3. **Fee unit and timing.** Take the fee in collateral at `redeem` only, or
-   also at `split`/`merge`? Per pool or flat?
-4. **Sat-mint collateral in parallel.** Run sat-denominated pools (tokens
-   from ordinary sat mints) alongside hashu pools from the start, or hashu
-   only first?
-5. ~~**Epoch indexing** for hashu backing.~~ Decided: market `n` is
-   backed by hashu keyset `n` (section 6).
-6. **Collateral mint failure.** What the oracle publishes, and whether it
-   freezes `split` for that pool, if an accepted mint goes offline.
-7. **PR 1 changes.** Moving from per-market units to one fixed unit with
-   inactive keysets, adding collateral pools, and dropping `sat` as the
-   built-in collateral are all changes to PR 1, held until this note is
-   agreed.
+## 9. Remaining implementation and policy choices
+
+The design review settled the outcome-token mapping, startup activation, retired-winner redemption, atomic-grid direction, Nostr-only operation with a shared HTTP/Nostr API, and redemption-only Ork fees.
+
+Items still requiring a concrete specification or policy decision:
+
+1. **Atomic grid details:** exact target-space indexing, edge inclusivity, finite listing strategy and validation against Bitcoin compact-target rules.
+2. **Fees:** redemption-fee rate, rounding, and whether rates differ by collateral pool. Split/merge have no Ork fee; underlying mint fees still apply.
+3. **Collateral rollout:** Hashu-only initially or additional Cashu collateral mints (including sat-denominated mints).
+4. **Collateral mint failure:** publication of failure status, suspension of splits, and treatment of outstanding claims.
+5. **Nostr envelope:** event kinds, correlation format, relay selection, retention, encrypted response routing, and recovery behavior.
+6. **Secondary markets:** atomic bundle order execution, liquidity and interoperability across independent oracles.
+
+**Decisions retained:** Ork is a general-purpose oracle-mint; the first application is Bitcoin difficulty level markets, resolving at the start of the predicted epoch and backed by matching-epoch Hashu vouchers. Each collateral pool is isolated. Unredeemed winners retain their claim through the collateral's defined rollover/conversion behavior.
