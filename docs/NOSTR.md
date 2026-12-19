@@ -68,6 +68,12 @@ others (decided by Asher, 2026-12-11):
 | **Identity key** (the oracle's npub) | every Nostr event: profile, announcement, markets, keysets, attestation events, responses | long-lived; rotates only on compromise |
 | **Attestation key** (`OracleMint::oracle_pubkey`) | the inner BIP-340 signature on each `Attestation` | rotates on a schedule or on compromise, by posting the new key on the profile (3.1) |
 | **Keyset seed** | Cashu blind signatures | per DESIGN.md; never on Nostr |
+| **Mint key** (`OracleMint::mint_pubkey`) | nothing yet; it is the mint's NUT-06 `pubkey` in `v1/info` and the `d` of its NIP-87 announcement | derived from the keyset seed, so it lives as long as the mint |
+
+The mint key is deliberately not the Nostr identity (Asher, 2026-12-18):
+serving a mint over Nostr doesn't make the npub the mint's key, so the
+identity can rotate (3.2) without changing the mint's NUT-06 key, and the
+mint key can't sign Nostr events.
 
 The npub is what users follow and what the track record hangs on.
 Attestation keys come and go under it.
@@ -143,7 +149,7 @@ Asher, 2026-12-12: **existing kinds only, no new kind numbers**:
 
 Reuse NIP-87 so existing mint finders list the oracle:
 
-- `d` = the oracle's NUT-06 pubkey.
+- `d` = the oracle's NUT-06 pubkey (its mint key, section 3; not the npub).
 - `u` = `nostr:<nprofile>` (identity key + relays), decided by Asher
   2026-12-12. NIP-87 expects a URL; clients that don't understand a
   `nostr:` one simply can't connect, which is correct. When the operator
@@ -455,6 +461,12 @@ Unchanged from DESIGN.md section 5, but now without a server:
   over Nostr, without forking CDK. The `ork/v1/*` methods are extra calls
   on top.
 - The connection string is the `nostr:nprofile…` from the announcement.
+  CDK stores a mint as a URL, so a CDK wallet keeps it as
+  `nostr://nprofile1…`; the connector accepts both.
+- Lightning-address and BIP-353 lookups (for melting to a payee) aren't
+  mint calls, so the connector makes them over HTTPS/DNS as CDK's HTTP
+  client does. NUT-17 WebSocket subscriptions aren't offered over Nostr;
+  CDK wallets poll instead.
 - Bucket tokens are normal proofs, so NIP-60 wallets store and send them;
   they just won't value them (inactive keysets, DESIGN.md section 4).
 
@@ -486,8 +498,19 @@ retry cache, limits; `tests/rpc.rs`), the request/response/info events in
 `src/nostr.rs`, and `ork::nostr::server` behind the `nostr-server` feature
 (`src/nostr/server.rs`): it answers requests, publishes the catalog, and
 posts attestations on resolution. `tests/nostr_server.rs` already runs
-split → swap → resolve → redeem through an in-process relay, so step 5 is
-mostly the client side (`NostrConnector`).
+split → swap → resolve → redeem through an in-process relay. Step 5 is in:
+`ork::nostr::client::NostrConnector` (`nostr-client` feature,
+`src/nostr/client.rs`) sends every method above from a fresh key per
+attempt, retries the identical request on timeout and on "payout
+pending", and reads markets, keysets, attestations and the attestation key
+from published events. With the `cdk-wallet` feature it implements CDK's
+`MintConnector` (`src/nostr/wallet.rs`), mapping each NUT call, including
+mint and melt for mints that offer them, to the method named after its
+HTTP path; a CDK wallet stores the oracle as `nostr://nprofile1…`.
+`tests/nostr_client.rs` runs the lifecycle through the connector and has an
+unmodified CDK `Wallet` receive outcome claims over Nostr. The NUT-06
+`pubkey` is now the separate mint key (section 3), a compressed key CDK
+can parse, instead of the Nostr identity.
 
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.

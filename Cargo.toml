@@ -25,11 +25,14 @@ nostr = { version = "0.44", optional = true, default-features = false, features 
 nostr-sdk = { version = "0.44", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["sync", "time", "rt", "macros"] }
 tracing = { version = "0.1", optional = true }
+cdk = { version = "0.18.7", optional = true, default-features = false, features = ["wallet", "bip353"] }
+async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 nostr-relay-builder = "0.44"
 nostr-sdk = { version = "0.44", default-features = false }
+cdk-sqlite = { version = "0.18.7", default-features = false, features = ["wallet"] }
 
 [features]
 # Run the oracle over Nostr: build and verify its profile, NIP-87
@@ -38,3 +41,12 @@ nostr = ["dep:nostr"]
 # The request/response server and publisher that talk to relays
 # (docs/NOSTR.md section 5.3, plan step 4). Implies `nostr`.
 nostr-server = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]
+# The wallet side: `ork::nostr::client::NostrConnector`, which sends
+# requests to an oracle (or any mint speaking the same envelope) over
+# relays (docs/NOSTR.md section 7, plan step 5). Implies `nostr`.
+nostr-client = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]
+# Implement CDK's wallet `MintConnector` on `NostrConnector`, so a CDK
+# `Wallet` can use a Nostr-only mint. Pulls in the `cdk` crate's wallet
+# (no protoc needed). `bip353` is on so the trait has the same shape
+# whichever other crate in the build enables it.
+cdk-wallet = ["nostr-client", "dep:cdk", "dep:async-trait"]

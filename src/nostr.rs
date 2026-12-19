@@ -22,8 +22,9 @@
 //! and is published on the profile, so either key can rotate.
 //!
 //! Everything in this module is pure: no relays, no network. The
-//! [`server`] submodule (`nostr-server` feature) connects to relays,
-//! answers requests and publishes these events.
+//! `server` submodule (`nostr-server` feature) connects to relays,
+//! answers requests and publishes these events; the `client` submodule
+//! (`nostr-client` feature) is the wallet side that sends requests.
 
 use cdk_common::nuts::{Id, KeySet};
 use nostr::nips::nip01::Coordinate;
@@ -42,8 +43,12 @@ use crate::difficulty::DifficultyEvent;
 use crate::event::{Categorical, Event};
 use crate::rpc;
 
+#[cfg(feature = "nostr-client")]
+pub mod client;
 #[cfg(feature = "nostr-server")]
 pub mod server;
+#[cfg(feature = "cdk-wallet")]
+pub mod wallet;
 
 /// NIP-01 profile metadata.
 pub const PROFILE_KIND: u16 = 0;
@@ -109,6 +114,12 @@ pub enum Error {
     /// Relay or connection failure.
     #[error("relay: {0}")]
     Relay(String),
+    /// No response within the client's timeout, after every attempt.
+    #[error("no response from the oracle")]
+    Timeout,
+    /// The oracle answered with a NUT error (`{code, detail}`).
+    #[error("oracle answered {}: {}", .0.code.to_code(), .0.detail)]
+    Response(cdk_common::error::ErrorResponse),
     /// The oracle-mint refused an operation.
     #[error("oracle: {0}")]
     Oracle(crate::Error),

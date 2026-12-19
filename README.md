@@ -93,6 +93,8 @@ An oracle can run with no server at all: everything it publishes and every opera
 
 The `nostr-server` feature runs the oracle on relays: `ork::nostr::server::Server` answers requests (swap, checkstate, restore, split, payout quote, merge, redeem), publishes the oracle's profile, announcement, keysets and markets, and posts each attestation when a market resolves. Requests are dispatched by `ork::rpc`, which has no transport of its own, so an optional HTTP front end can reuse it. Retrying an identical request is always safe.
 
+The `nostr-client` feature is the wallet side: `ork::nostr::client::NostrConnector` connects from the oracle's `nostr:nprofile…` address and sends each request from a fresh key (so requests can't be linked to each other or to the user), retrying the identical request if no answer comes. It covers info, keys, keysets, swap, checkstate, restore, split, payout quote (optionally naming the collateral mint and unit), merge and redeem, and reads markets, keysets, attestations and the current attestation key from the oracle's published events. The `cdk-wallet` feature adds CDK's wallet `MintConnector` on top, so an unmodified CDK `Wallet` can use a Nostr-only mint; standard mint and melt calls are mapped too, for mints that offer them over the same envelope. It uses the `cdk` crate's `wallet` feature only, so still no `protoc`.
+
 ```sh
 cargo test --all-features
 ```

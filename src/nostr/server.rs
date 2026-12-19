@@ -93,7 +93,7 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
         let info = rpc::mint_info(
             &config.name,
             &config.about,
-            &identity.public_key().to_hex(),
+            &oracle.mint_pubkey().to_hex(),
             &oracle,
             &pool,
         );
@@ -227,7 +227,7 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
                 .map_err(super::nostr_err)?,
             super::announcement(
                 id,
-                &id.public_key().to_hex(),
+                &oracle.mint_pubkey().to_hex(),
                 &super::Endpoints {
                     relays: self.config.relays.clone(),
                     urls: self.config.urls.clone(),
@@ -329,7 +329,7 @@ impl<E: EventType, C: CollateralMint + 'static> Server<E, C> {
         rpc::mint_info(
             &self.config.name,
             &self.config.about,
-            &self.identity.public_key().to_hex(),
+            &oracle.mint_pubkey().to_hex(),
             oracle,
             &self.pool,
         )
