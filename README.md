@@ -85,6 +85,8 @@ You only need Rust 1.85 or newer. No `protoc` is required: the crate uses CDK's 
 cargo test
 ```
 
+CI (`.github/workflows/ci.yml`) runs on every push and pull request: `cargo fmt --check`, clippy, and the tests with default and with all features, all with warnings as errors, plus the docs build.
+
 ### Nostr (`nostr` feature)
 
 An oracle can run with no server at all: everything it publishes and every operation travels over Nostr relays. The design is in [docs/NOSTR.md](docs/NOSTR.md). So far the `nostr` feature builds and verifies the oracle's public events, all on existing Nostr kinds: its profile naming the current attestation key, a NIP-87 announcement with a `nostr:` address, market and keyset definitions (NIP-78), and attestations as notes in the oracle's public feed. It also builds and checks the encrypted request and response events (NIP-47 kinds 23194/23195, NIP-44 v2) that carry every mint operation.
