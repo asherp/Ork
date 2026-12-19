@@ -512,6 +512,12 @@ unmodified CDK `Wallet` receive outcome claims over Nostr. The NUT-06
 `pubkey` is now the separate mint key (section 3), a compressed key CDK
 can parse, instead of the Nostr identity.
 
+Step 7 has started: the `ork` binary (`cli` feature) has `ork init`,
+`ork keys` and `ork run`, which serves an oracle on difficulty markets
+with a live chain source and an HTTP collateral mint, and persists across
+restarts (docs/TESTNET5.md). The user-side commands (`ork markets`,
+`ork split`, `ork redeem`) come with the wallet connector.
+
 Each step is its own PR. Steps 2 and 5 depend on the core/example split
 landing first, so they use the generic market types.
 

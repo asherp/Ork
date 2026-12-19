@@ -310,3 +310,47 @@ async fn requests_are_checked() {
         .unwrap();
     assert_eq!(r.error.unwrap().code.to_code(), codes::NOT_IMPLEMENTED);
 }
+
+#[tokio::test]
+async fn markets_added_while_running_are_published_and_served() {
+    let s = setup(0).await;
+    let next = Categorical::yes_no("ships-q2", "Does the release ship in Q2?").unwrap();
+    s.server.add_markets([next.clone()]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let info: serde_json::Value = s.call("v1/info", &()).await.unwrap();
+    let markets = info["ork"]["markets"].as_array().unwrap();
+    assert!(markets.iter().any(|m| m == "ships-q2"), "{info}");
+
+    let published = s
+        .client
+        .fetch_events(
+            Filter::new()
+                .author(s.oracle)
+                .identifier(on::market_d("ships-q2")),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    let market = published.iter().next().expect("new market published");
+    let content = on::parse_market::<Categorical>(market, &s.oracle).unwrap();
+    let keys: KeysResponse = s.call("v1/keys", &()).await.unwrap();
+    for id in &content.pools[0].keysets {
+        assert!(keys.keysets.iter().any(|k| &k.id == id));
+    }
+
+    // A resolution whose note didn't go out can be posted again.
+    s.server
+        .oracle()
+        .write()
+        .await
+        .resolve_with("ships-q2", 0)
+        .unwrap();
+    let note = s.server.post_attestation("ships-q2").await.unwrap();
+    let parsed = on::parse_attestation::<Categorical>(&note, &s.oracle).unwrap();
+    assert_eq!(parsed.outcome, 0);
+    assert!(
+        s.server.post_attestation(MARKET).await.is_err(),
+        "not resolved"
+    );
+}

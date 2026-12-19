@@ -75,7 +75,7 @@ Numeric events can reuse `BucketScheme`, which splits a log change `r = ln(new /
 
 ### Not built yet
 
-A Lightning payment backend for deposits and withdrawals, a transport for the operations above (HTTP or Nostr), persistent storage for attestations, a live difficulty source (Bitcoin Core or Esplora), and crash-safe (saga-based) processing. Also not built: an HTTP client for collateral mints (tests use an in-process mint), persistence for pool holdings and pending payouts, and separate keysets per collateral pool (for now one pool backs all of an oracle's outcome keysets).
+A Lightning payment backend for deposits and withdrawals, an HTTP front end for the operations above, crash-safe (saga-based) processing, and separate keysets per collateral pool (for now one pool backs all of an oracle's outcome keysets).
 
 ### Build and test
 
@@ -97,6 +97,17 @@ The `nostr-client` feature is the wallet side: `ork::nostr::client::NostrConnect
 
 ```sh
 cargo test --all-features
+```
+
+### Running an oracle (`cli` feature)
+
+The `ork` binary runs an oracle on Bitcoin difficulty markets, over Nostr only, with its collateral held at another Cashu mint. It reads block headers from a node's JSON-RPC or an Esplora API (`chain` feature, `ork::chain`), talks to the collateral mint over the standard Cashu HTTP API (`http-mint` feature, `ork::http_mint::HttpMint`), and keeps its keysets and spent proofs in SQLite (`OracleMint::open`), its collateral and pending payouts in a JSON file (`Pool::open`), and its attestations on disk (`OracleMint::restore_resolution`), so it survives restarts. It opens markets on upcoming epochs as the chain moves and resolves each once its block is confirmed.
+
+The first deployment is a demo on Bitcoin testnet 5 with test ecash as collateral: [docs/TESTNET5.md](docs/TESTNET5.md) and [examples/testnet5.toml](examples/testnet5.toml).
+
+```sh
+cargo run --features cli -- init examples/testnet5.toml
+cargo run --features cli -- run examples/testnet5.toml
 ```
 
 ### Publish to crates.io

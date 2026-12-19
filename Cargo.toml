@@ -24,12 +24,16 @@ thiserror = "2"
 nostr = { version = "0.44", optional = true, default-features = false, features = ["std", "nip44"] }
 nostr-sdk = { version = "0.44", optional = true, default-features = false }
 tokio = { version = "1", optional = true, features = ["sync", "time", "rt", "macros"] }
-tracing = { version = "0.1", optional = true }
+tracing = "0.1"
+toml = { version = "0.8", optional = true }
+getrandom = { version = "0.2", optional = true }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt", "env-filter", "ansi"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
 cdk = { version = "0.18.7", optional = true, default-features = false, features = ["wallet", "bip353"] }
 async-trait = { version = "0.1", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process"] }
 nostr-relay-builder = "0.44"
 nostr-sdk = { version = "0.44", default-features = false }
 cdk-sqlite = { version = "0.18.7", default-features = false, features = ["wallet"] }
@@ -40,13 +44,26 @@ cdk-sqlite = { version = "0.18.7", default-features = false, features = ["wallet
 nostr = ["dep:nostr"]
 # The request/response server and publisher that talk to relays
 # (docs/NOSTR.md section 5.3, plan step 4). Implies `nostr`.
-nostr-server = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]
+nostr-server = ["nostr", "dep:nostr-sdk", "dep:tokio"]
+# Read block headers from a Bitcoin node's JSON-RPC or an Esplora API
+# (`ork::chain`), for the difficulty example.
+chain = ["dep:reqwest"]
+# Hold collateral at a Cashu mint over its HTTP API (`ork::http_mint`).
+http-mint = ["dep:reqwest"]
+# The `ork` binary: run an oracle over Nostr on difficulty markets, with
+# collateral at a Cashu mint over HTTP (docs/TESTNET5.md).
+cli = ["nostr-server", "chain", "http-mint", "tokio/rt-multi-thread", "tokio/signal", "tokio/fs", "dep:toml", "dep:getrandom", "dep:tracing-subscriber"]
 # The wallet side: `ork::nostr::client::NostrConnector`, which sends
 # requests to an oracle (or any mint speaking the same envelope) over
 # relays (docs/NOSTR.md section 7, plan step 5). Implies `nostr`.
-nostr-client = ["nostr", "dep:nostr-sdk", "dep:tokio", "dep:tracing"]
+nostr-client = ["nostr", "dep:nostr-sdk", "dep:tokio"]
 # Implement CDK's wallet `MintConnector` on `NostrConnector`, so a CDK
 # `Wallet` can use a Nostr-only mint. Pulls in the `cdk` crate's wallet
 # (no protoc needed). `bip353` is on so the trait has the same shape
 # whichever other crate in the build enables it.
 cdk-wallet = ["nostr-client", "dep:cdk", "dep:async-trait"]
+
+[[bin]]
+name = "ork"
+path = "src/bin/ork.rs"
+required-features = ["cli"]

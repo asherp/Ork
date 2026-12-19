@@ -1,1 +1,5 @@
 target/
+
+# ork binary data directories
+/ork-testnet5/
+/examples/ork-testnet5/

@@ -78,22 +78,45 @@ impl<E: Event> OracleMint<E> {
     /// Build an oracle-mint backed by an in-memory database.
     ///
     /// `seed` derives the mint's keysets (one per (event, outcome), plus `sat`);
-    /// `oracle_key` signs attestations. Swap `memory::empty()` for
-    /// `MintSqliteDatabase::new(path)` to persist.
+    /// `oracle_key` signs attestations. See [`Self::open`] to persist.
     pub async fn new_in_memory(
         config: OracleConfig<E>,
         seed: &[u8],
         oracle_key: Keypair,
     ) -> Result<Self, Error> {
         let db = Arc::new(memory::empty().await?);
+        Self::with_db(config, db, seed, oracle_key).await
+    }
 
+    /// Build an oracle-mint whose keysets and spent proofs live in the
+    /// SQLite file at `path` (created if missing), so it survives restarts.
+    ///
+    /// Resolutions are not stored here: keep each [`Attestation`] (it is
+    /// public anyway) and hand it back with [`Self::restore_resolution`]
+    /// after reopening, before serving requests.
+    pub async fn open(
+        config: OracleConfig<E>,
+        path: &std::path::Path,
+        seed: &[u8],
+        oracle_key: Keypair,
+    ) -> Result<Self, Error> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| Error::BadRequest(format!("database path {path:?} is not UTF-8")))?;
+        let db = Arc::new(MintSqliteDatabase::new(path).await?);
+        Self::with_db(config, db, seed, oracle_key).await
+    }
+
+    async fn with_db(
+        config: OracleConfig<E>,
+        db: Arc<MintSqliteDatabase>,
+        seed: &[u8],
+        oracle_key: Keypair,
+    ) -> Result<Self, Error> {
         let mut markets = BTreeMap::new();
         for event in config.events {
             let id = event.id();
-            check_id(&id)?;
-            if event.outcomes() < 2 {
-                return Err(Error::BadEvent(format!("{id} has fewer than two outcomes")));
-            }
+            check_event(&event)?;
             if markets.contains_key(&id) {
                 return Err(Error::BadEvent(format!("duplicate event id {id}")));
             }
@@ -108,12 +131,11 @@ impl<E: Event> OracleMint<E> {
 
         // Input fees stay at zero: the oracle's revenue is the redemption fee
         // charged in `redeem`.
-        let amounts: Vec<u64> = (0..32).map(|i| 1u64 << i).collect();
         let mut units = HashMap::new();
-        units.insert(CurrencyUnit::Sat, (0, amounts.clone()));
+        units.insert(CurrencyUnit::Sat, (0, keyset_amounts()));
         for state in markets.values() {
             for unit in state.event.units() {
-                units.insert(unit, (0, amounts.clone()));
+                units.insert(unit, (0, keyset_amounts()));
             }
         }
 
@@ -121,49 +143,86 @@ impl<E: Event> OracleMint<E> {
         // Lightning, and the standard NUT HTTP API (keys, swap, checkstate).
         let signatory = DbSignatory::new(db.clone(), seed, units.clone(), HashMap::new()).await?;
 
-        // Create a keyset for every unit that doesn't have an active one yet
-        // (all of them on a fresh database).
-        let existing: HashSet<CurrencyUnit> = signatory
-            .keysets()
-            .await?
-            .keysets
-            .into_iter()
-            .filter(|ks| ks.active)
-            .map(|ks| ks.unit)
-            .collect();
-        for (unit, (input_fee_ppk, amounts)) in units {
-            if !existing.contains(&unit) {
-                signatory
-                    .rotate_keyset(RotateKeyArguments {
-                        unit,
-                        amounts,
-                        input_fee_ppk,
-                        keyset_id_type: KeySetVersion::Version01,
-                        final_expiry: None,
-                    })
-                    .await?;
-            }
-        }
-
-        let mut keysets = HashMap::new();
-        let mut active = HashMap::new();
-        for ks in signatory.keysets().await?.keysets {
-            if ks.active {
-                active.insert(ks.unit.clone(), ks.id);
-            }
-            keysets.insert(ks.id, ks);
-        }
-
-        Ok(Self {
+        let mut mint = Self {
             db,
             signatory,
-            keysets,
-            active,
+            keysets: HashMap::new(),
+            active: HashMap::new(),
             oracle_key,
             mint_key: mint_key(seed)?,
             fee_ppk: config.redemption_fee_ppk,
             markets,
-        })
+        };
+        // Every keyset in the database is loaded, active ones as active:
+        // after a restart that includes markets that had resolved, until
+        // `restore_resolution` retires them again.
+        for ks in mint.signatory.keysets().await?.keysets {
+            if ks.active {
+                mint.active.insert(ks.unit.clone(), ks.id);
+            }
+            mint.keysets.insert(ks.id, ks);
+        }
+        mint.ensure_keysets(units.into_keys()).await?;
+        Ok(mint)
+    }
+
+    /// Create a keyset for each of `units` that has none yet.
+    async fn ensure_keysets(
+        &mut self,
+        units: impl IntoIterator<Item = CurrencyUnit>,
+    ) -> Result<(), Error> {
+        let mut created = false;
+        for unit in units {
+            if self.keysets.values().any(|ks| ks.unit == unit) {
+                continue;
+            }
+            self.signatory
+                .rotate_keyset(RotateKeyArguments {
+                    unit,
+                    amounts: keyset_amounts(),
+                    input_fee_ppk: 0,
+                    keyset_id_type: KeySetVersion::Version01,
+                    final_expiry: None,
+                })
+                .await?;
+            created = true;
+        }
+        if created {
+            for ks in self.signatory.keysets().await?.keysets {
+                if !self.keysets.contains_key(&ks.id) {
+                    if ks.active {
+                        self.active.insert(ks.unit.clone(), ks.id);
+                    }
+                    self.keysets.insert(ks.id, ks);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Offer a new market while running, e.g. the next epoch as the chain
+    /// moves on. Creates its outcome keysets. Adding a market that is
+    /// already offered with the same terms does nothing.
+    pub async fn add_event(&mut self, event: E) -> Result<(), Error> {
+        let id = event.id();
+        if let Some(existing) = self.markets.get(&id) {
+            if existing.event.terms() == event.terms() {
+                return Ok(());
+            }
+            return Err(Error::BadEvent(format!(
+                "{id} is already offered with other terms"
+            )));
+        }
+        check_event(&event)?;
+        self.ensure_keysets(event.units()).await?;
+        self.markets.insert(
+            id,
+            MarketState {
+                event,
+                resolution: None,
+            },
+        );
+        Ok(())
     }
 
     /// The event with id `id`, if offered.
@@ -355,10 +414,40 @@ impl<E: Event> OracleMint<E> {
             .map(|d| d.as_secs())
             .unwrap_or_default();
         let att = Attestation::sign(&self.oracle_key, &event, evidence, now)?;
+        // Publishing the attestation is the caller's job (any transport), so
+        // the track record is auditable. Keep it to restore after a restart.
+        self.apply_resolution(id, att.clone());
+        Ok(att)
+    }
 
-        // TODO: persist attestations. Publishing them is the caller's job
-        // (any transport), so the track record is auditable.
-        for unit in event.units() {
+    /// Put back a resolution this oracle signed earlier, after reopening
+    /// with [`Self::open`]. The attestation must verify, be signed by this
+    /// oracle's key, and match the market's terms. Restoring a resolution
+    /// that is already in place does nothing.
+    pub fn restore_resolution(&mut self, att: Attestation<E>) -> Result<(), Error> {
+        att.verify()?;
+        if att.oracle_pubkey != self.oracle_pubkey() {
+            return Err(Error::BadAttestation);
+        }
+        let id = att.event.id();
+        let state = self.state(&id)?;
+        if state.event.terms() != att.event.terms() {
+            return Err(Error::BadEvent(format!(
+                "attestation for {id} has other terms than the market"
+            )));
+        }
+        match &state.resolution {
+            Some(existing) if existing == &att => Ok(()),
+            Some(_) => Err(Error::AlreadyResolved(id)),
+            None => {
+                self.apply_resolution(&id, att);
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_resolution(&mut self, id: &str, att: Attestation<E>) {
+        for unit in att.event.units() {
             if let Some(ks) = self
                 .active
                 .remove(&unit)
@@ -368,9 +457,8 @@ impl<E: Event> OracleMint<E> {
             }
         }
         if let Some(s) = self.markets.get_mut(id) {
-            s.resolution = Some(att.clone());
+            s.resolution = Some(att);
         }
-        Ok(att)
     }
 
     /// After resolution, exchange winning claims for `sat`, minus the fee.
@@ -735,6 +823,19 @@ impl<E: Event> OracleMint<E> {
             .map_err(|_| Error::AlreadySpent)?;
         Ok(())
     }
+}
+
+fn keyset_amounts() -> Vec<u64> {
+    (0..32).map(|i| 1u64 << i).collect()
+}
+
+fn check_event<E: Event>(event: &E) -> Result<(), Error> {
+    let id = event.id();
+    check_id(&id)?;
+    if event.outcomes() < 2 {
+        return Err(Error::BadEvent(format!("{id} has fewer than two outcomes")));
+    }
+    Ok(())
 }
 
 fn check_set_size<E: Event>(event: &E, got: usize) -> Result<(), Error> {

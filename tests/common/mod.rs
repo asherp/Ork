@@ -3,6 +3,8 @@
 //! switches to fail a swap or lose its response.
 #![allow(dead_code)]
 
+pub mod http;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
