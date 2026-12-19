@@ -69,6 +69,7 @@ pub struct OracleMint<E: Event> {
     keysets: HashMap<Id, SignatoryKeySet>,
     active: HashMap<CurrencyUnit, Id>,
     oracle_key: Keypair,
+    mint_key: Keypair,
     fee_ppk: u64,
     markets: BTreeMap<String, MarketState<E>>,
 }
@@ -148,6 +149,7 @@ impl<E: Event> OracleMint<E> {
             keysets: HashMap::new(),
             active: HashMap::new(),
             oracle_key,
+            mint_key: mint_key(seed)?,
             fee_ppk: config.redemption_fee_ppk,
             markets,
         };
@@ -309,6 +311,15 @@ impl<E: Event> OracleMint<E> {
     /// The oracle's attestation public key (x-only).
     pub fn oracle_pubkey(&self) -> XOnlyPublicKey {
         self.oracle_key.x_only_public_key().0
+    }
+
+    /// The mint's own public key: the NUT-06 `pubkey` in `v1/info` and the
+    /// `d` tag of its NIP-87 announcement. Derived from the keyset seed, so
+    /// it is stable for the life of the mint and needs no extra secret. It
+    /// is neither the Nostr identity key nor the attestation key, so each
+    /// of the three can be handled on its own (docs/NOSTR.md section 3).
+    pub fn mint_pubkey(&self) -> PublicKey {
+        PublicKey::from(self.mint_key.public_key())
     }
 
     /// Resolution of a market, if it has resolved.
@@ -843,4 +854,15 @@ fn unique_outputs<'a>(outputs: impl IntoIterator<Item = &'a BlindedMessage>) -> 
         }
     }
     Ok(())
+}
+
+/// The mint key: secp256k1 key from SHA-256 of a domain tag and the seed.
+fn mint_key(seed: &[u8]) -> Result<Keypair, Error> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"ork/mint-key/v1");
+    h.update(seed);
+    let secret: [u8; 32] = h.finalize().into();
+    Keypair::from_seckey_slice(&cdk_common::SECP256K1, &secret)
+        .map_err(|e| Error::BadEvent(format!("mint key: {e}")))
 }
