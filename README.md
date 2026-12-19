@@ -95,6 +95,10 @@ The `nostr-server` feature runs the oracle on relays: `ork::nostr::server::Serve
 
 The `nostr-client` feature is the wallet side: `ork::nostr::client::NostrConnector` connects from the oracle's `nostr:nprofile…` address and sends each request from a fresh key (so requests can't be linked to each other or to the user), retrying the identical request if no answer comes. It covers info, keys, keysets, swap, checkstate, restore, split, payout quote (optionally naming the collateral mint and unit), merge and redeem, and reads markets, keysets, attestations and the current attestation key from the oracle's published events. The `cdk-wallet` feature adds CDK's wallet `MintConnector` on top, so an unmodified CDK `Wallet` can use a Nostr-only mint; standard mint and melt calls are mapped too, for mints that offer them over the same envelope. It uses the `cdk` crate's `wallet` feature only, so still no `protoc`.
 
+### Background wallet (`walletd` feature)
+
+`orkd` is a Cashu wallet that runs as a background daemon on a desktop or server, so an oracle (which must stay online) has somewhere to live. It holds several mints over HTTP or Nostr in one SQLite file, owns a BIP-39 seed, and takes commands on a local Unix socket (`orkd balance`, `orkd receive cashuB…`, `orkd send …`). Services such as the oracle plug in through `ork::walletd::Service`. See [docs/WALLETD.md](docs/WALLETD.md).
+
 ```sh
 cargo test --all-features
 ```
