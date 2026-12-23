@@ -70,10 +70,11 @@ others (decided by Asher, 2026-12-11):
 | **Keyset seed** | Cashu blind signatures | per DESIGN.md; never on Nostr |
 | **Mint key** (`OracleMint::mint_pubkey`) | nothing yet; it is the mint's NUT-06 `pubkey` in `v1/info` and the `d` of its NIP-87 announcement | derived from the keyset seed, so it lives as long as the mint |
 
-The mint key is deliberately not the Nostr identity (Asher, 2026-12-18):
-serving a mint over Nostr doesn't make the npub the mint's key, so the
-identity can rotate (3.2) without changing the mint's NUT-06 key, and the
-mint key can't sign Nostr events.
+The mint key and the Nostr identity are separate keys (Asher, 2026-12-18).
+Nostr is only the transport: the npub identifies who publishes and answers,
+while the mint key identifies the mint to Cashu wallets. Rotating the
+identity (3.2) therefore leaves the NUT-06 `pubkey` unchanged, and the mint
+key is never used to sign Nostr events.
 
 The npub is what users follow and what the track record hangs on.
 Attestation keys come and go under it.
