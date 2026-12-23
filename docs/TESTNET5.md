@@ -10,9 +10,10 @@ nothing in the code is testnet-specific.
 > from two public block explorers (testnet5.info and rbitcoin.space) and
 > settles only when both agree. It trusts them to report the real testnet 5
 > chain; it doesn't verify proof of work itself. That's acceptable for
-> test coins. A real difficulty oracle would run its own well-connected node and follow
-> the live network itself; anyone can still re-check every attestation
-> against the chain.
+> test coins. With real money at stake, the oracle should validate the
+> chain itself from a full node it operates, peered widely enough that no
+> single peer can feed it a false chain. Either way, anyone can re-check
+> every attestation against the chain.
 
 ## Testnet 5 in brief
 
@@ -153,7 +154,7 @@ These are deliberately config, not code:
    an option; switching is a config change and a fresh `pool.json`.
 2. **Chain source.** Decided for the demo: the public explorers
    testnet5.info and rbitcoin.space, which must agree, with the disclaimer
-   above. A real (mainnet) difficulty oracle runs its own well-connected node.
+   above. On mainnet, use a full node the operator runs, with many peers.
 3. **Host.** Any always-on machine; nothing inbound is needed.
 4. **Relays.** The example lists three large public relays.
 5. **Bucket edges.** Fixed at `ork init` for the life of the data

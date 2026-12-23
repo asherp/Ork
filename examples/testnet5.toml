@@ -6,7 +6,7 @@ network = "testnet5"
 # to this file. Back it up: it holds the oracle's keys and its ecash.
 data_dir = "ork-testnet5"
 name = "Ork (testnet 5 demo)"
-about = "Demo Ork oracle-mint: difficulty markets on Bitcoin testnet 5 epochs, backed by test ecash. Not real money. For this demo the oracle reads testnet 5 from two public block explorers that must agree, and trusts them. A real difficulty oracle would run its own well-connected node."
+about = "Demo Ork oracle-mint: difficulty markets on Bitcoin testnet 5 epochs, backed by test ecash. Not real money. For this demo the oracle reads testnet 5 from two public block explorers that must agree, and trusts them. For real money, read the chain from a full node you operate, with enough peers that no single one can mislead it."
 
 # CHOOSE: relays the oracle reads and writes.
 relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
@@ -24,11 +24,11 @@ poll_secs = 60
 edges_bps = [-2000, -500, 0, 500, 2000]
 
 [chain]
-# Demo choice (Asher, 2026-12-17): two public testnet 5 explorers with
+# For the demo: two public testnet 5 explorers with
 # mempool-style (Esplora-compatible) APIs. Every source listed must agree on
 # each settling block's hash and nBits, so one bad source can delay a
-# resolution but not change it. The demo trusts these explorers; a real
-# difficulty oracle would run its own well-connected node.
+# resolution but not change it. The demo trusts these explorers. For real
+# money, use a full node you operate, with plenty of peers.
 # API paths not yet checked against the live sites: `ork init` refuses any
 # source whose block 0 isn't the testnet 5 genesis, so a wrong path fails
 # loudly. Adjust if needed.
