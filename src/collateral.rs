@@ -18,21 +18,27 @@
 //! Crash safety: the user's claims are burnt before the swap. If the swap
 //! fails, or its response is lost, the payout is kept as pending and
 //! [`Pool::retry`] finishes it with the very same outputs (re-sending the
-//! swap, then falling back to NUT-09 restore). Pending payouts live in
-//! memory in this scaffold; they need persisting before real funds.
+//! swap, then falling back to NUT-09 restore). A pool made with
+//! [`Pool::open`] writes its holdings and pending payouts to a JSON file
+//! after every change, so neither is lost on a restart; one made with
+//! [`Pool::new`] keeps them in memory only.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cdk_common::amount::SplitTarget;
 use cdk_common::dhke::construct_proofs;
 use cdk_common::nuts::{
-    BlindSignature, BlindedMessage, CurrencyUnit, Id, KeySetInfo, Keys, PreMintSecrets, Proof,
-    Proofs, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+    BlindSignature, BlindedMessage, CurrencyUnit, Id, KeySetInfo, Keys, PreMint, PreMintSecrets,
+    Proof, Proofs, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
+use cdk_common::secret::Secret;
 use cdk_common::Amount;
+use cdk_common::SecretKey;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
@@ -77,13 +83,81 @@ pub struct PayoutQuote {
 }
 
 /// A payout whose swap at the collateral mint hasn't completed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Pending {
     request: SwapRequest,
     /// How many of the request's outputs are the user's (the rest are the
     /// oracle's change).
     user_outputs: usize,
+    #[serde(with = "premint_serde")]
     change: Option<PreMintSecrets>,
+}
+
+/// What a persistent pool writes to its file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Snapshot {
+    /// Collateral mint URL and unit, checked on reopening.
+    pool: String,
+    holdings: Vec<Proof>,
+    /// Proofs taken out of `holdings` for a payout that hasn't been sent
+    /// yet. Nothing was spent, so on reopening they go back to holdings.
+    #[serde(default)]
+    reserved: Vec<Proof>,
+    pending: BTreeMap<u64, Pending>,
+    next_ticket: u64,
+}
+
+/// `PreMintSecrets` is `Serialize` only; store its parts.
+mod premint_serde {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Stored {
+        keyset_id: Id,
+        secrets: Vec<(BlindedMessage, Secret, SecretKey, Amount)>,
+    }
+
+    pub fn serialize<S: serde::Serializer>(
+        v: &Option<PreMintSecrets>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        v.as_ref()
+            .map(|p| Stored {
+                keyset_id: p.keyset_id,
+                secrets: p
+                    .secrets
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.blinded_message.clone(),
+                            m.secret.clone(),
+                            m.r.clone(),
+                            m.amount,
+                        )
+                    })
+                    .collect(),
+            })
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<PreMintSecrets>, D::Error> {
+        Ok(Option::<Stored>::deserialize(d)?.map(|st| PreMintSecrets {
+            keyset_id: st.keyset_id,
+            secrets: st
+                .secrets
+                .into_iter()
+                .map(|(blinded_message, secret, r, amount)| PreMint {
+                    blinded_message,
+                    secret,
+                    r,
+                    amount,
+                    derivation_index: None,
+                })
+                .collect(),
+        }))
+    }
 }
 
 /// Payout reserved from a pool, checked and ready to send.
@@ -100,8 +174,12 @@ pub struct Pool<C: CollateralMint> {
     mint: C,
     unit: CurrencyUnit,
     holdings: Mutex<Vec<Proof>>,
+    reserved: Mutex<Vec<Proof>>,
     pending: Mutex<BTreeMap<u64, Pending>>,
     next_ticket: AtomicU64,
+    store: Option<PathBuf>,
+    /// Serialises writes to `store`.
+    save_lock: Mutex<()>,
 }
 
 impl<C: CollateralMint> Pool<C> {
@@ -111,8 +189,73 @@ impl<C: CollateralMint> Pool<C> {
             mint,
             unit,
             holdings: Mutex::new(Vec::new()),
+            reserved: Mutex::new(Vec::new()),
             pending: Mutex::new(BTreeMap::new()),
             next_ticket: AtomicU64::new(1),
+            store: None,
+            save_lock: Mutex::new(()),
+        }
+    }
+
+    /// A pool of `unit` ecash at `mint` kept in the JSON file at `path`:
+    /// loaded if it exists, rewritten (atomically, via a temporary file)
+    /// after every change. The file holds spendable ecash, so keep it
+    /// private and backed up.
+    pub fn open(mint: C, unit: CurrencyUnit, path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref().to_path_buf();
+        let mut pool = Self::new(mint, unit);
+        if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|e| store_err(&path, e))?;
+            let snap: Snapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Collateral(format!("reading {}: {e}", path.display())))?;
+            if snap.pool != pool.name() {
+                return Err(Error::Collateral(format!(
+                    "{} holds pool {}, not {}",
+                    path.display(),
+                    snap.pool,
+                    pool.name()
+                )));
+            }
+            let mut holdings = snap.holdings;
+            holdings.extend(snap.reserved);
+            pool.holdings = Mutex::new(holdings);
+            pool.next_ticket = AtomicU64::new(
+                snap.next_ticket
+                    .max(snap.pending.keys().max().map_or(1, |t| t + 1)),
+            );
+            pool.pending = Mutex::new(snap.pending);
+        }
+        pool.store = Some(path);
+        pool.save()?;
+        Ok(pool)
+    }
+
+    /// Write the pool to its file, if it has one.
+    fn save(&self) -> Result<(), Error> {
+        let Some(path) = &self.store else {
+            return Ok(());
+        };
+        let _guard = self.save_lock.lock().expect("save lock");
+        let snap = Snapshot {
+            pool: self.name(),
+            holdings: self.holdings.lock().expect("pool lock").clone(),
+            reserved: self.reserved.lock().expect("pool lock").clone(),
+            pending: self.pending.lock().expect("pool lock").clone(),
+            next_ticket: self.next_ticket.load(Ordering::Relaxed),
+        };
+        let bytes = serde_json::to_vec_pretty(&snap)
+            .map_err(|e| Error::Collateral(format!("encoding pool: {e}")))?;
+        let tmp = path.with_extension("tmp");
+        write_private(&tmp, &bytes).map_err(|e| store_err(&tmp, e))?;
+        std::fs::rename(&tmp, path).map_err(|e| store_err(path, e))?;
+        Ok(())
+    }
+
+    /// Like [`Self::save`], for paths where the ecash has already moved and
+    /// failing the request would lose track of it: log and carry on.
+    fn save_or_warn(&self) {
+        if let Err(e) = self.save() {
+            tracing::error!("pool not saved: {e}");
         }
     }
 
@@ -216,6 +359,7 @@ impl<C: CollateralMint> Pool<C> {
             .await?;
         let proofs = unblind(response.signatures, &pre, &keys)?;
         self.holdings.lock().expect("pool lock").extend(proofs);
+        self.save_or_warn();
         Ok(credit)
     }
 
@@ -248,9 +392,18 @@ impl<C: CollateralMint> Pool<C> {
                 got,
             });
         }
-        let mut holdings = self.holdings.lock().expect("pool lock");
-        let selected = select(&holdings, amount)?;
-        holdings.retain(|p| !selected.iter().any(|s| s.secret == p.secret));
+        let selected = {
+            let mut holdings = self.holdings.lock().expect("pool lock");
+            let selected = select(&holdings, amount)?;
+            holdings.retain(|p| !selected.iter().any(|s| s.secret == p.secret));
+            // Reserved proofs stay in the file (as `reserved`) until the
+            // payout is pending, so a crash in between doesn't lose them.
+            self.reserved
+                .lock()
+                .expect("pool lock")
+                .extend(selected.iter().cloned());
+            selected
+        };
         Ok(Reserved {
             inputs: selected,
             outputs,
@@ -262,10 +415,18 @@ impl<C: CollateralMint> Pool<C> {
     /// Put reserved proofs back, when the payout was refused before
     /// anything was burnt.
     pub(crate) fn release(&self, reserved: Reserved) {
+        self.unreserve(&reserved.inputs);
         self.holdings
             .lock()
             .expect("pool lock")
             .extend(reserved.inputs);
+    }
+
+    fn unreserve(&self, proofs: &[Proof]) {
+        self.reserved
+            .lock()
+            .expect("pool lock")
+            .retain(|p| !proofs.iter().any(|s| s.secret == p.secret));
     }
 
     /// Run a reserved payout: one swap at the collateral mint with the
@@ -293,10 +454,14 @@ impl<C: CollateralMint> Pool<C> {
             change,
         };
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        self.unreserve(pending.request.inputs());
         self.pending
             .lock()
             .expect("pool lock")
             .insert(ticket, pending.clone());
+        // The payout must be on disk before its swap is sent: once sent,
+        // the pool proofs are gone and only this entry can recover them.
+        self.save()?;
         self.complete(ticket, pending).await
     }
 
@@ -330,6 +495,7 @@ impl<C: CollateralMint> Pool<C> {
             self.holdings.lock().expect("pool lock").extend(proofs);
         }
         self.pending.lock().expect("pool lock").remove(&ticket);
+        self.save_or_warn();
         Ok(sigs)
     }
 
@@ -415,4 +581,23 @@ fn premint(keyset_id: Id, keys: &Keys, amount: u64) -> Result<PreMintSecrets, Er
 fn unblind(sigs: Vec<BlindSignature>, pre: &PreMintSecrets, keys: &Keys) -> Result<Proofs, Error> {
     construct_proofs(sigs, pre.rs(), pre.secrets(), keys)
         .map_err(|e| Error::Collateral(e.to_string()))
+}
+
+fn store_err(path: &Path, e: std::io::Error) -> Error {
+    Error::Collateral(format!("{}: {e}", path.display()))
+}
+
+/// Write `bytes` to `path`, readable by the owner only where supported.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }

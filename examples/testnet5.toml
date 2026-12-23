@@ -1,0 +1,45 @@
+# Ork demo oracle on Bitcoin testnet 5 (BIP95), collateral in test ecash.
+# See docs/TESTNET5.md. Values marked CHOOSE are still to decide.
+
+network = "testnet5"
+# Keys, the mint database, the collateral pool and attestations. Relative
+# to this file. Back it up: it holds the oracle's keys and its ecash.
+data_dir = "ork-testnet5"
+name = "Ork (testnet 5 demo)"
+about = "Demo Ork oracle-mint: difficulty markets on Bitcoin testnet 5 epochs, backed by test ecash. Not real money. For this demo the oracle reads testnet 5 from two public block explorers that must agree, and trusts them. For real money, read the chain from a full node you operate, with enough peers that no single one can mislead it."
+
+# CHOOSE: relays the oracle reads and writes.
+relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+
+# Markets on the next N epochs are open at any time.
+epochs_ahead = 3
+redemption_fee_ppk = 0
+min_pow = 0
+poll_secs = 60
+
+# Bucket edges in log basis points (ln(D(n) / D(n-1)) * 10000), fixed at
+# `ork init`. A retarget is capped at x4 either way (about +/-13863 bps).
+# These are wide because testnet 5 hashrate swings: 6 buckets,
+# below -20%, -20..-5%, -5..0%, 0..+5%, +5..+20%, above +20% (roughly).
+edges_bps = [-2000, -500, 0, 500, 2000]
+
+[chain]
+# For the demo: two public testnet 5 explorers with
+# mempool-style (Esplora-compatible) APIs. Every source listed must agree on
+# each settling block's hash and nBits, so one bad source can delay a
+# resolution but not change it. The demo trusts these explorers. For real
+# money, use a full node you operate, with plenty of peers.
+# API paths not yet checked against the live sites: `ork init` refuses any
+# source whose block 0 isn't the testnet 5 genesis, so a wrong path fails
+# loudly. Adjust if needed.
+esplora = ["https://testnet5.info/api", "https://rbitcoin.space/api"]
+# Or a local node / bitcoin-kernel testnet5 Esplora, alone or alongside:
+# esplora = ["http://127.0.0.1:3497"]
+# rpc_url = "http://127.0.0.1:18352"
+# rpc_cookie = "/home/ork/.bitcoin/testnet5/.cookie"
+confirmations = 6
+
+[collateral]
+# Public Cashu test mint (fake Lightning, free ecash); chosen by Asher.
+mint = "https://testnut.cashu.space"
+unit = "sat"
